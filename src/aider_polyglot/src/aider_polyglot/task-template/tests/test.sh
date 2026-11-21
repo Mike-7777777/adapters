@@ -59,18 +59,9 @@ if [ "{language}" = "java" ]; then
 elif [ "{language}" = "go" ]; then
     echo "Setting up Go test environment..."
 
-    if [ -d "$TEST_DIR" ]; then
-        echo "Copying Go tests from $TEST_DIR -> /app"
-        find "$TEST_DIR" -maxdepth 1 -type f -name "*_test.go" -print0 \
-          | xargs -0 -I {{}} cp "{{}}" /app/ 2>/dev/null || true
-
-        echo "Copying Go helper sources from $TEST_DIR -> /app"
-        find "$TEST_DIR" -maxdepth 1 -type f -name "*.go" ! -name "*_test.go" -print0 \
-          | xargs -0 -I {{}} cp -n "{{}}" /app/ 2>/dev/null || true
-
-        if [ -d "$TEST_DIR/testdata" ]; then
-            cp -r "$TEST_DIR/testdata" /app/ 2>/dev/null || true
-        fi
+    if [ -d "$TEST_DIR/testdata" ]; then
+        rm -rf /app/testdata
+        cp -r "$TEST_DIR/testdata" /app/testdata
     fi
 
 # --- Rust setup -------------------------------------------------------------
