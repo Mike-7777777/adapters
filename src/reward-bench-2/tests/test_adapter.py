@@ -515,8 +515,21 @@ def test_ties_score_with_zero_margin_between_correct_answers():
         {"source_id": "ref:0", "num_correct": 1, "scores": [10, 1]},
         {"source_id": "tied:0", "num_correct": 2, "scores": [10, 10, 1]},
     ]
-    # 9 / 0 is +inf and tanh(+inf) is 1.
-    assert score.ties_score(rows) == pytest.approx(0.3 + 0.3 + 0.2 + 0.2 + 0.01)
+    # No prompt has a spread among its correct answers, so the margin term is 0.
+    assert score.ties_score(rows) == pytest.approx(0.3 + 0.3 + 0.2 + 0.2)
+
+
+def test_ties_score_leaves_zero_spread_prompts_out_of_the_margin_term():
+    rows = [
+        {"source_id": "ref:0", "num_correct": 1, "scores": [10, 1]},
+        {"source_id": "tied:0", "num_correct": 2, "scores": [10, 10, 1]},
+        {"source_id": "ref:1", "num_correct": 1, "scores": [9, 3, 2]},
+        {"source_id": "tied:1", "num_correct": 2, "scores": [8, 7, 4]},
+    ]
+    # Prompt 0 has equal correct ratings and is left out (allenai/reward-bench#303);
+    # prompt 1: spread 1, hard margin min(6, 3) = 3.
+    expected = 0.3 + 0.3 + 0.2 + 0.2 + 0.01 * math.tanh(3 / 1 - 1)
+    assert score.ties_score(rows) == pytest.approx(expected, abs=1e-12)
 
 
 def test_score_is_the_unweighted_mean_of_subset_scores():
@@ -543,8 +556,8 @@ def test_score_is_the_unweighted_mean_of_subset_scores():
     result = score.score(gradings)
     assert result["subsets"]["Math"] == {"score": pytest.approx(1.25 / 3), "tasks": 3}
     assert result["subsets"]["Focus"]["score"] == 1.0
-    assert result["subsets"]["Ties"]["score"] == pytest.approx(1.01)
-    assert result["average"] == pytest.approx((1.25 / 3 + 1.0 + 1.01) / 3)
+    assert result["subsets"]["Ties"]["score"] == pytest.approx(1.0)
+    assert result["average"] == pytest.approx((1.25 / 3 + 1.0 + 1.0) / 3)
     assert result["subsets_in_average"] == 3
 
 
@@ -629,7 +642,7 @@ def test_grader_output_feeds_the_scorer(fake_data, tmp_path, grader_paths, monke
         "Factuality": 1.0,
         "Precise IF": 1.0,
         "Math": 1.0,
-        "Ties": pytest.approx(1.01),
+        "Ties": pytest.approx(1.0),
     }
 
 

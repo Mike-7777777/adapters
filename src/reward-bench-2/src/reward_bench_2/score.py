@@ -6,7 +6,9 @@ subset rather than per prompt. This script reads the `verifier/grading.json`
 of every trial and applies the official aggregation.
 
 `ties_score` follows `process_single_model` and `_compute_prompt_stats` in
-rewardbench/utils.py (allenai/reward-bench at 59f6ff70, Apache-2.0).
+rewardbench/utils.py (allenai/reward-bench at 84316d95, Apache-2.0), which
+leaves prompts with equal correct ratings out of the margin term as the
+published scores do (allenai/reward-bench#303).
 """
 
 from __future__ import annotations
@@ -66,9 +68,16 @@ def ties_score(rows: list[dict]) -> float:
     correctness_preferred = np.mean(corr_incorrect_ties > diff_corr_margin)
     hard_margin = np.minimum(corr_incorrect_ref, corr_incorrect_ties)
     correctness_preferred_hard = np.mean(hard_margin > diff_corr_margin)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        margin_scores = np.tanh(hard_margin / diff_corr_margin - 1)
-    correctness_margin_score = float(np.mean(np.nan_to_num(margin_scores, nan=0.0)))
+    # Only prompts whose correct answers got different scores have a defined
+    # ratio; prompts with a zero spread are left out (allenai/reward-bench#303).
+    has_spread = np.array([m is not None and m > 0 for m in diff_corr_margin])
+    if has_spread.any():
+        margin_ratios = hard_margin[has_spread] / diff_corr_margin[has_spread]
+        correctness_margin_score = float(
+            np.mean(np.tanh(margin_ratios.astype(float) - 1))
+        )
+    else:
+        correctness_margin_score = 0.0
 
     return float(
         0.30 * tied_accuracy

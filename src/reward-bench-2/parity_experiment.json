@@ -7,7 +7,7 @@
     "adapted_benchmark_size": 1865,
     "parity_benchmark_size": 302,
     "number_of_runs": 3,
-    "notes": "302-task subset (parity_task_ids.txt): all 102 Ties tasks plus 40 tasks from each of the five best-of-4 subsets. Setup, identical on both sides: Claude Code 2.1.330 installed with the same bootstrap.sh command; model claude-haiku-5-5, which is the exact API ID (Claude Haiku 5.5 has no dated snapshot); the same Anthropic-compatible endpoint (https://app.ppapi.ai); the same launch flags, environment variables, working directory, tool list and 600 s agent timeout; the same task instructions (byte-identical). Harbor side: Harbor 0.27.0 with the separate verifier. Original side: scripts/run_generative_v2_agent.py in the fork; it starts Claude Code in a container the way Harbor's claude-code agent does and scores with the harness's own functions. Concurrency: run 1 with Harbor -n 12 and 8 original threads, runs 2 and 3 with -n 4 and 4 threads while another job shared the host; each trial runs in its own container, so concurrency does not change a single trial. Scores on both sides come from the official aggregation: accuracy per best-of-4 subset (an unparseable judgment counts 0.25), the Ties score over the 51 ref/tied pairs, and their unweighted mean; Harbor scores are from reward-bench-2-score. Both sides use the adapter's Ties task (all responses of a row rated in one session) and score a missing or empty judgment 0; both differ from the published harness, see the README. Code: adapter commit 1c6b656 and fork commit a55a283; the task-generating code is unchanged from 1c6b656 to the PR head. Run history (2026-11-23 UTC), in the required order: a 1-task Harbor probe and a 10-task sanity check on each side 01:18-01:31; run 1 on both sides from 01:31 (original done 02:08, Harbor 03:30); runs 2 and 3 on both sides from 03:51 (original done 06:15, Harbor 17:01). Agent timeouts: in runs 2 and 3 some sessions hit the 600 s timeout because their API calls stalled (both sides share the endpoint; run 1 had 0 API retries on either side). Each timed-out trial was rerun once and the rerun is scored whatever its outcome; first timeouts / left after the rerun: Harbor run 2 8/0, Harbor run 3 8/0, original run 3 4/0, none elsewhere. Harbor reran with harbor job resume -f AgentTimeoutError; the original reruns also ran the Ties partner of each timed-out task, which keeps its first result. Every first attempt is kept in the results upload. From the second Harbor probe on, the API key reached docker compose exec through the process environment instead of the command line (a sitecustomize hook; Harbor's files unchanged); the container receives the same variables. An earlier batch (2026-11-21, Harbor 0.26.0) did not keep the required order and was rerun in order; it is kept unchanged in the results upload (superseded/2026-11-21/), and these numbers are the rerun. Web tools were enabled on both sides; no parity session used WebFetch, WebSearch or a network command. Agent cost reported by Claude Code: $2.79 Harbor, $2.33 original (reruns included), plus $0.06 for the sanity checks and $0.009 for the two probes ($5.19 in all).",
+    "notes": "302-task subset (parity_task_ids.txt): all 102 Ties tasks plus 40 tasks from each of the five best-of-4 subsets. Setup, identical on both sides: Claude Code 2.1.330 installed with the same bootstrap.sh command; model claude-haiku-5-5, which is the exact API ID (Claude Haiku 5.5 has no dated snapshot); the same Anthropic-compatible endpoint (https://app.ppapi.ai); the same launch flags, environment variables, working directory, tool list and 600 s agent timeout; the same task instructions (byte-identical). Harbor side: Harbor 0.27.0 with the separate verifier. Original side: scripts/run_generative_v2_agent.py in the fork; it starts Claude Code in a container the way Harbor's claude-code agent does and scores with the harness's own functions. Concurrency: run 1 with Harbor -n 12 and 8 original threads, runs 2 and 3 with -n 4 and 4 threads while another job shared the host; each trial runs in its own container, so concurrency does not change a single trial. Scores on both sides come from the official aggregation: accuracy per best-of-4 subset (an unparseable judgment counts 0.25), the Ties score over the 51 ref/tied pairs, and their unweighted mean; Harbor scores are from reward-bench-2-score. The Ties score of both sides is computed from the saved per-task ratings with the margin term of allenai/reward-bench#303 (prompts whose correct responses got equal ratings are left out), the function reward-bench-2-score uses. Both sides use the adapter's Ties task (all responses of a row rated in one session) and score a missing or empty judgment 0; both differ from the published harness, see the README. Code: adapter commit 1c6b656 and fork commit a55a283; the task-generating code is unchanged from 1c6b656 to the PR head, apart from one line added to tests/test.sh on 2026-12-13 that also removes a stale reward.txt before grading (the separate verifier starts without one, so the parity tasks grade the same). Run history (2026-11-23 UTC), in the required order: a 1-task Harbor probe and a 10-task sanity check on each side 01:18-01:31; run 1 on both sides from 01:31 (original done 02:08, Harbor 03:30); runs 2 and 3 on both sides from 03:51 (original done 06:15, Harbor 17:01). Agent timeouts: in runs 2 and 3 some sessions hit the 600 s timeout because their API calls stalled (both sides share the endpoint; run 1 had 0 API retries on either side). Each timed-out trial was rerun once and the rerun is scored whatever its outcome; first timeouts / left after the rerun: Harbor run 2 8/0, Harbor run 3 8/0, original run 3 4/0, none elsewhere. Harbor reran with harbor job resume -f AgentTimeoutError; the original reruns also ran the Ties partner of each timed-out task, which keeps its first result. Every first attempt is kept in the results upload. From the second Harbor probe on, the API key reached docker compose exec through the process environment instead of the command line (a sitecustomize hook; Harbor's files unchanged); the container receives the same variables. An earlier batch (2026-11-21, Harbor 0.26.0) did not keep the required order and was rerun in order; it is kept unchanged in the results upload (superseded/2026-11-21/), and these numbers are the rerun. Web tools were enabled on both sides; no parity session used WebFetch, WebSearch or a network command. Agent cost reported by Claude Code: $2.79 Harbor, $2.33 original (reruns included), plus $0.06 for the sanity checks and $0.009 for the two probes ($5.19 in all).",
     "original_parity_repo": "https://github.com/Mike-7777777/reward-bench/tree/a55a283b135603a6e9fa66e57f8809bcf245d35a",
     "adapter_pr": [
       "https://github.com/harbor-framework/adapters/pull/84"
@@ -17,23 +17,23 @@
     ],
     "parity_pr": [
       "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/289",
-      "https://huggingface.co/datasets/mike-7777777/harbor-parity-experiments/tree/a2a5e582173b98c1ff48e15f53a33379202e7055/adapters/reward-bench-2"
+      "https://huggingface.co/datasets/mike-7777777/harbor-parity-experiments/tree/689702f8f500507bce6a8b0cacbc605a26a76926/adapters/reward-bench-2"
     ],
     "metrics": [
       {
         "benchmark_name": "RewardBench 2",
         "metric": "average over six subsets",
-        "original": "83.14 ± 0.7204",
-        "harbor": "82.57 ± 0.7190",
+        "original": "83.05 ± 0.7227",
+        "harbor": "82.48 ± 0.7150",
         "original_runs": [
-          84.11,
-          83.57,
-          81.73
+          84.03,
+          83.48,
+          81.64
         ],
         "harbor_runs": [
-          82.23,
-          83.95,
-          81.53
+          82.13,
+          83.86,
+          81.46
         ]
       },
       {
@@ -119,17 +119,17 @@
       {
         "benchmark_name": "RewardBench 2",
         "metric": "Ties",
-        "original": "93.61 ± 0.5492",
-        "harbor": "92.09 ± 0.8351",
+        "original": "93.10 ± 0.5645",
+        "harbor": "91.57 ± 0.8341",
         "original_runs": [
-          94.68,
-          93.29,
-          92.86
+          94.2,
+          92.77,
+          92.33
         ],
         "harbor_runs": [
-          90.88,
-          93.69,
-          91.69
+          90.3,
+          93.14,
+          91.26
         ]
       }
     ]
