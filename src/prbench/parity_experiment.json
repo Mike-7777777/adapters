@@ -7,7 +7,7 @@
     "adapted_benchmark_size": 1100,
     "parity_benchmark_size": 200,
     "number_of_runs": 2,
-    "notes": "Two runs per side, 2026-11-21, on adapter commit 4691d49 (later commits change no file the agent sees; see the README). 200-task subset, 100 per domain, stratified by hard-subset membership and topic (parity_task_ids.txt); this entry is both domains, the next two are Finance and Legal. Same agent build, model and judge on both sides: Claude Code 2.1.322, claude-haiku-5-5, judge gpt-5.6-terra (o4-mini is not served on the parity endpoint and gpt-4.1 is refused there); the endpoint reported these model names for every agent and judge call. Harbor side: Harbor 0.26.0, prbench_parity.yaml. Original side: the fork's harbor_parity/run_agent.py collects the replies and the fork's evals.py grades them (final_response_source: prefilled), at fork commit e7b4453; the fork changes no scoring code (its HARBOR_PARITY.md lists the changes). Metric: mean unclipped task score floored at 0 (mean_clipped), in percent; runs to 4 decimals. Paired per task (both runs averaged, n = 200): Harbor - original +0.0002 +/- 0.0059 (SE), correlation of per-task means 0.92 (scripts/paired_parity.py in the upload). Every task graded on both sides; no Harbor exceptions, failed judge calls or agent errors. One original-side agent run (run 1, legal-740a326c927c1ce16ffee6b8) wrote no reply; upstream sends the empty reply to the judge, which marked one criterion met (task score 0.094), while the Harbor grader scores an empty reply 0 without a judge call. Cost of the two runs: at most $202 on both sides, agent and judge. Parity files: the shared-dataset PR in parity_pr cannot take uploads while harborframework/parity-experiments is over the Hugging Face limit of 1,000,000 files (harbor-framework/adapters#129); the same adapters/prbench/ folder is at https://huggingface.co/datasets/mike-7777777/harbor-parity-experiments/tree/9fbf606835507587e205b4fc96ed034e076fa60f/adapters/prbench (pinned commit), with SHA256 checksums in manifests/prbench.sha256 at the root of that dataset.",
+    "notes": "Two runs per side, 2026-11-21, on adapter commit 4691d49 (commits up to 1ed8661 change no file the agent sees; 8629c3b changes the instruction, see the 2026-12-18 rerun entries). 200-task subset, 100 per domain, stratified by hard-subset membership and topic (parity_task_ids.txt); this entry is both domains, the next two are Finance and Legal. Same agent build, model and judge on both sides: Claude Code 2.1.322, claude-haiku-5-5, judge gpt-5.6-terra (o4-mini is not served on the parity endpoint and gpt-4.1 is refused there); the endpoint reported these model names for every agent and judge call. Harbor side: Harbor 0.26.0, prbench_parity.yaml. Original side: the fork's harbor_parity/run_agent.py collects the replies and the fork's evals.py grades them (final_response_source: prefilled), at fork commit e7b4453; the fork changes no scoring code (its HARBOR_PARITY.md lists the changes). Metric: mean unclipped task score floored at 0 (mean_clipped), in percent; runs to 4 decimals. Paired per task (both runs averaged, n = 200): Harbor - original +0.0002 +/- 0.0059 (SE), correlation of per-task means 0.92 (scripts/paired_parity.py in the upload). Every task graded on both sides; no Harbor exceptions, failed judge calls or agent errors. One original-side agent run (run 1, legal-740a326c927c1ce16ffee6b8) wrote no reply; upstream sends the empty reply to the judge, which marked one criterion met (task score 0.094), while the Harbor grader scores an empty reply 0 without a judge call. Cost of the two runs: at most $202 on both sides, agent and judge. Parity files: the shared-dataset PR in parity_pr cannot take uploads while harborframework/parity-experiments is over the Hugging Face limit of 1,000,000 files (harbor-framework/adapters#129); the same adapters/prbench/ folder is at https://huggingface.co/datasets/mike-7777777/harbor-parity-experiments/tree/d66ec59b6ac72331c4bcf1192c8184f58706b5c5/adapters/prbench (pinned commit), with SHA256 checksums in manifests/prbench.sha256 at the root of that dataset.",
     "original_parity_repo": "https://github.com/Mike-7777777/PRBench/tree/e7b4453a1e4bb543f8726efced94355087cea6fc",
     "adapter_pr": [
       "https://github.com/harbor-framework/adapters/pull/83"
@@ -103,6 +103,114 @@
         "harbor_runs": [
           47.2502,
           45.7303
+        ]
+      }
+    ]
+  },
+  {
+    "adapter_name": "prbench",
+    "agent": "claude-code@2.1.322",
+    "model": "claude-haiku-5-5",
+    "date": "2026-12-18",
+    "adapted_benchmark_size": 1100,
+    "parity_benchmark_size": 30,
+    "number_of_runs": 2,
+    "notes": "Rerun with the instruction of adapter commit 8629c3b (canaries first, stripped by Harbor; last sentence 'Work without human input.' instead of 'Do not ask for clarification and do not ask for human help.'; judge responses without a verdict retried on both sides), 2026-12-17/18 UTC. 30 of the 200 parity tasks (18 Finance, 12 Legal; rerun_ids.txt in the results upload), two runs per side, after a 1-task probe and a 10-task sanity check. Same agent build, model and judge as the 2026-11-21 entries (Claude Code 2.1.322, claude-haiku-5-5, gpt-5.6-terra); Harbor 0.27.0 with the separate verifier; original side: fork commit ca3c80f, whose instruction is byte-identical to what Harbor shows the agent. The Harbor side installed the same Claude Code binary from a local copy checked against the release manifest's SHA256. Each trial that hit the 1,800 s agent limit ran once more and the rerun counts as it is (Harbor 5, one of which hit the limit again and was graded; original 1). On the same 30 tasks the 2026-11-21 runs score 51.47 and 50.29 (original) and 46.45 and 51.14 (Harbor); that batch also ran on Harbor 0.26.0 and another host. Cost: about $59 on the parity API, of which $13.10 agent cost reported by Claude Code.",
+    "original_parity_repo": "https://github.com/Mike-7777777/PRBench/tree/ca3c80f5e6a29871cf98dc45ad3dab9e1e57a81b",
+    "adapter_pr": [
+      "https://github.com/harbor-framework/adapters/pull/83"
+    ],
+    "dataset_pr": [
+      "https://github.com/harbor-framework/harbor-datasets/pull/295"
+    ],
+    "parity_pr": [
+      "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/290"
+    ],
+    "metrics": [
+      {
+        "benchmark_name": "PRBench",
+        "metric": "mean_clipped (both domains)",
+        "original": "58.29 ± 0.56",
+        "harbor": "60.53 ± 1.83",
+        "original_runs": [
+          58.8518,
+          57.7308
+        ],
+        "harbor_runs": [
+          62.3622,
+          58.698
+        ]
+      }
+    ]
+  },
+  {
+    "adapter_name": "prbench",
+    "agent": "claude-code@2.1.322",
+    "model": "claude-haiku-5-5",
+    "date": "2026-12-18",
+    "adapted_benchmark_size": 1100,
+    "parity_benchmark_size": 30,
+    "number_of_runs": 2,
+    "notes": "Rerun with the instruction of adapter commit 8629c3b (canaries first, stripped by Harbor; last sentence 'Work without human input.' instead of 'Do not ask for clarification and do not ask for human help.'; judge responses without a verdict retried on both sides), 2026-12-17/18 UTC. 30 of the 200 parity tasks (18 Finance, 12 Legal; rerun_ids.txt in the results upload), two runs per side, after a 1-task probe and a 10-task sanity check. Same agent build, model and judge as the 2026-11-21 entries (Claude Code 2.1.322, claude-haiku-5-5, gpt-5.6-terra); Harbor 0.27.0 with the separate verifier; original side: fork commit ca3c80f, whose instruction is byte-identical to what Harbor shows the agent. The Harbor side installed the same Claude Code binary from a local copy checked against the release manifest's SHA256. Each trial that hit the 1,800 s agent limit ran once more and the rerun counts as it is (Harbor 5, one of which hit the limit again and was graded; original 1). On the same 30 tasks the 2026-11-21 runs score 51.47 and 50.29 (original) and 46.45 and 51.14 (Harbor); that batch also ran on Harbor 0.26.0 and another host. Cost: about $59 on the parity API, of which $13.10 agent cost reported by Claude Code. This entry is Finance.",
+    "original_parity_repo": "https://github.com/Mike-7777777/PRBench/tree/ca3c80f5e6a29871cf98dc45ad3dab9e1e57a81b",
+    "adapter_pr": [
+      "https://github.com/harbor-framework/adapters/pull/83"
+    ],
+    "dataset_pr": [
+      "https://github.com/harbor-framework/harbor-datasets/pull/295"
+    ],
+    "parity_pr": [
+      "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/290"
+    ],
+    "metrics": [
+      {
+        "benchmark_name": "PRBench Finance",
+        "metric": "mean_clipped (Finance)",
+        "original": "59.77 ± 3.23",
+        "harbor": "60.62 ± 4.05",
+        "original_runs": [
+          63.0036,
+          56.5345
+        ],
+        "harbor_runs": [
+          64.665,
+          56.5702
+        ]
+      }
+    ]
+  },
+  {
+    "adapter_name": "prbench",
+    "agent": "claude-code@2.1.322",
+    "model": "claude-haiku-5-5",
+    "date": "2026-12-18",
+    "adapted_benchmark_size": 1100,
+    "parity_benchmark_size": 30,
+    "number_of_runs": 2,
+    "notes": "Rerun with the instruction of adapter commit 8629c3b (canaries first, stripped by Harbor; last sentence 'Work without human input.' instead of 'Do not ask for clarification and do not ask for human help.'; judge responses without a verdict retried on both sides), 2026-12-17/18 UTC. 30 of the 200 parity tasks (18 Finance, 12 Legal; rerun_ids.txt in the results upload), two runs per side, after a 1-task probe and a 10-task sanity check. Same agent build, model and judge as the 2026-11-21 entries (Claude Code 2.1.322, claude-haiku-5-5, gpt-5.6-terra); Harbor 0.27.0 with the separate verifier; original side: fork commit ca3c80f, whose instruction is byte-identical to what Harbor shows the agent. The Harbor side installed the same Claude Code binary from a local copy checked against the release manifest's SHA256. Each trial that hit the 1,800 s agent limit ran once more and the rerun counts as it is (Harbor 5, one of which hit the limit again and was graded; original 1). On the same 30 tasks the 2026-11-21 runs score 51.47 and 50.29 (original) and 46.45 and 51.14 (Harbor); that batch also ran on Harbor 0.26.0 and another host. Cost: about $59 on the parity API, of which $13.10 agent cost reported by Claude Code. This entry is Legal.",
+    "original_parity_repo": "https://github.com/Mike-7777777/PRBench/tree/ca3c80f5e6a29871cf98dc45ad3dab9e1e57a81b",
+    "adapter_pr": [
+      "https://github.com/harbor-framework/adapters/pull/83"
+    ],
+    "dataset_pr": [
+      "https://github.com/harbor-framework/harbor-datasets/pull/295"
+    ],
+    "parity_pr": [
+      "https://huggingface.co/datasets/harborframework/parity-experiments/discussions/290"
+    ],
+    "metrics": [
+      {
+        "benchmark_name": "PRBench Legal",
+        "metric": "mean_clipped (Legal)",
+        "original": "56.07 ± 3.45",
+        "harbor": "60.40 ± 1.49",
+        "original_runs": [
+          52.624,
+          59.5254
+        ],
+        "harbor_runs": [
+          58.9079,
+          61.8896
         ]
       }
     ]
