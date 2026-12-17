@@ -210,7 +210,7 @@ Checks (raw job directories, logs and scripts are in the results upload linked a
 
 - Download errors from `huggingface_hub`: Hugging Face is unreachable; set `HF_ENDPOINT` to a mirror.
 - `numpy produced answer positions that differ from the pinned official seed-0 positions`: the installed numpy draws a different stream; use the version in `uv.lock`.
-- `trial(s) have no reward or grading.json`: those trials failed before or during verification; rerun them, or pass `--allow-ungraded` to score the rest.
+- `trial(s) have no result, reward or grading.json`: those trials were interrupted (a trial folder without `result.json`) or failed before or during verification; rerun them, or pass `--allow-ungraded` to score the rest.
 - `task ... was graded more than once`: the job holds several attempts of a task; the scorer takes one run at a time.
 
 ## Citation

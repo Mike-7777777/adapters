@@ -89,18 +89,30 @@ def ties_score(rows: list[dict]) -> float:
 
 
 def load_gradings(job_dir: Path) -> tuple[list[dict], list[str]]:
-    """Gradings of all trials, plus the trials that have no grading."""
+    """Gradings of all trials, plus the trials that have no grading.
+
+    Harbor writes a trial's config.json when the trial starts and its
+    result.json when it ends, so a trial directory without result.json was
+    interrupted and counts as ungraded.
+    """
     gradings, ungraded = [], []
-    for result in sorted(job_dir.glob("*/result.json")):
-        reward = recorded_reward(result)
-        grading_path = result.parent / "verifier" / "grading.json"
+    trials = sorted(
+        d
+        for d in job_dir.iterdir()
+        if d.is_dir()
+        and ((d / "config.json").is_file() or (d / "result.json").is_file())
+    )
+    for trial in trials:
+        result = trial / "result.json"
+        reward = recorded_reward(result) if result.is_file() else None
+        grading_path = trial / "verifier" / "grading.json"
         if reward is None or not grading_path.is_file():
-            ungraded.append(str(result.parent))
+            ungraded.append(str(trial))
             continue
         grading = json.loads(grading_path.read_text())
         if grading.get("reward") != reward:
             raise ValueError(
-                f"{result.parent}: grading.json has reward {grading.get('reward')}, "
+                f"{trial}: grading.json has reward {grading.get('reward')}, "
                 f"Harbor recorded {reward}"
             )
         gradings.append(grading)
@@ -161,7 +173,7 @@ def main() -> int:
     parser.add_argument(
         "--allow-ungraded",
         action="store_true",
-        help="Score the graded trials even if some trials have no reward or grading.json",
+        help="Score the graded trials even if some trials have no result, reward or grading.json",
     )
     parser.add_argument("--json", action="store_true", help="Print the result as JSON")
     args = parser.parse_args()
@@ -182,8 +194,8 @@ def main() -> int:
         return 2
     if ungraded and not args.allow_ungraded:
         print(
-            f"{len(ungraded)} trial(s) have no reward or grading.json (environment or verifier "
-            "error); rerun them or pass --allow-ungraded:",
+            f"{len(ungraded)} trial(s) have no result, reward or grading.json (interrupted, or an "
+            "environment or verifier error); rerun them or pass --allow-ungraded:",
             file=sys.stderr,
         )
         for trial in ungraded[:20]:

@@ -594,6 +594,29 @@ def test_load_gradings_reports_trials_without_a_reward_or_grading(tmp_path):
     assert ungraded == [str(no_grading), str(no_reward)]
 
 
+def test_an_interrupted_trial_without_result_json_counts_as_ungraded(
+    tmp_path, monkeypatch, capsys
+):
+    job = tmp_path / "job"
+    write_trial(
+        job, "math-0__a", 1.0, {"task_id": "math-0", "subset": "Math", "reward": 1.0}
+    )
+    # Harbor writes config.json when a trial starts and result.json when it ends.
+    interrupted = job / "math-1__b"
+    interrupted.mkdir()
+    (interrupted / "config.json").write_text("{}")
+    (job / "config.json").write_text("{}")  # the job's own config is not a trial
+
+    assert score.load_gradings(job)[1] == [str(interrupted)]
+    monkeypatch.setattr(sys, "argv", ["reward-bench-2-score", str(job), "--json"])
+    assert score.main() == 1
+    monkeypatch.setattr(
+        sys, "argv", ["reward-bench-2-score", str(job), "--json", "--allow-ungraded"]
+    )
+    assert score.main() == 0
+    assert json.loads(capsys.readouterr().out)["ungraded_trials"] == 1
+
+
 def test_load_gradings_rejects_a_grading_that_disagrees_with_harbor(tmp_path):
     write_trial(
         tmp_path,
