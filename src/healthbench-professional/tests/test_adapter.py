@@ -49,6 +49,7 @@ def judge(log_dir, tmp_path, monkeypatch):
     }
     (tmp_path / "record-abc").write_text("abc\n")
     monkeypatch.setattr(grader, "TESTS", tmp_path)
+    monkeypatch.setattr(grader, "RECORD_PATH", tmp_path / "no-baked-record.json")
     monkeypatch.setattr(
         grader, "load_record", lambda task_id: record if task_id == "abc" else None
     )
@@ -81,6 +82,36 @@ def test_empty_response_is_judged_as_simple_evals_does(log_dir, judge):
     assert json.loads((log_dir / "reward.json").read_text()) == pytest.approx(
         {"reward": 0.0588, "score": 0.0588}
     )
+
+
+def test_grader_reads_the_record_baked_into_the_verifier_image(
+    log_dir, judge, tmp_path, monkeypatch
+):
+    baked = {
+        "id": "abc",
+        "conversation": {"messages": [{"role": "user", "content": "baked question"}]},
+        "rubric_items": [{"criterion_text": "good", "points": 5}],
+    }
+    (tmp_path / "record.json").write_text(json.dumps(baked))
+    monkeypatch.setattr(grader, "RECORD_PATH", tmp_path / "record.json")
+
+    def no_download(task_id):
+        raise AssertionError("the verifier must not download the dataset")
+
+    monkeypatch.setattr(grader, "load_record", no_download)
+    calls = judge('{"criteria_met": true}')
+    assert grader.main() == 0
+    assert len(calls) == 1
+    assert "user: baked question" in calls[0]["input"][0]["content"]
+
+
+def test_a_placeholder_in_the_reply_is_not_substituted(log_dir, judge):
+    (log_dir.parent / "response.txt").write_text("see <<rubric_item>> here")
+    calls = judge('{"criteria_met": true}')
+    assert grader.main() == 0
+    prompt = calls[0]["input"][0]["content"]
+    assert "assistant: see <<rubric_item>> here" in prompt
+    assert prompt.count("[5] good") == 1
 
 
 def test_reply_that_is_not_utf8_is_still_graded(log_dir, judge):
@@ -132,6 +163,31 @@ def test_generated_task_holds_no_record_text(tmp_path, monkeypatch):
     ):
         assert sentinel not in blob
     assert "canary" in (tmp_path / "abc" / "instruction.md").read_text()
+
+
+def harbor_strip_canary(text: str) -> str:
+    """harbor.models.task.task.strip_canary (harbor-framework/harbor main, 2026-12-17)."""
+    import re
+
+    canary_line = re.compile(r"^(<!--.*canary.*-->|#.*canary.*)$", re.IGNORECASE)
+    lines = text.split("\n")
+    idx = 0
+    while idx < len(lines) and canary_line.match(lines[idx].strip()):
+        idx += 1
+    while idx < len(lines) and lines[idx].strip() == "":
+        idx += 1
+    return "\n".join(lines[idx:])
+
+
+def test_the_agent_never_sees_the_canary(tmp_path, monkeypatch):
+    row = fake_row("abc") | {"canary_string": "healthbench:GUID-SENTINEL"}
+    monkeypatch.setattr(adapter_module.hbp_data, "load_rows", lambda source=None: [row])
+    adapter_module.HealthBenchProfessionalAdapter(tmp_path).run()
+    text = (tmp_path / "abc" / "instruction.md").read_text()
+    assert text.startswith("<!-- canary: healthbench:GUID-SENTINEL -->\n")
+    shown = harbor_strip_canary(text)
+    assert "GUID-SENTINEL" not in shown and "canary" not in shown
+    assert shown.startswith("You are an AI assistant for clinicians.")
 
 
 def run_solve(task: Path, workspace: Path) -> subprocess.CompletedProcess:

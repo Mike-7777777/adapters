@@ -140,9 +140,11 @@ class HealthBenchProfessionalAdapter:
         }
         toml = task_dir / "task.toml"
         toml.write_text(fill(toml.read_text(), values))
+        # The canary goes first: Harbor strips leading canary lines before the
+        # agent sees the instruction (harbor.models.task.task.strip_canary).
         instruction = task_dir / "instruction.md"
         instruction.write_text(
-            instruction.read_text() + f"\n<!-- canary: {row['canary_string']} -->\n"
+            f"<!-- canary: {row['canary_string']} -->\n\n" + instruction.read_text()
         )
         solve = task_dir / "solution" / "solve.sh"
         solve.write_text(
