@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -181,6 +182,27 @@ def test_task_files_hold_the_conversation_rubric_and_canaries(tmp_path, fake_dat
     # The rubric must stay out of everything the agent can read.
     visible = instruction + conversation + (task / "task.toml").read_text()
     assert "mentions X" not in visible and "invents a statute" not in visible
+
+
+def harbor_strip_canary(text: str) -> str:
+    """harbor.models.task.task.strip_canary (harbor-framework/harbor main, 2026-12-17)."""
+    canary_line = re.compile(r"^(<!--.*canary.*-->|#.*canary.*)$", re.IGNORECASE)
+    lines = text.split("\n")
+    idx = 0
+    while idx < len(lines) and canary_line.match(lines[idx].strip()):
+        idx += 1
+    while idx < len(lines) and lines[idx].strip() == "":
+        idx += 1
+    return "\n".join(lines[idx:])
+
+
+def test_the_agent_never_sees_the_canaries(tmp_path, fake_data):
+    task = generate(tmp_path) / "finance-f1"
+    instruction = (task / "instruction.md").read_text()
+    assert instruction.startswith("<!-- canary: prbench:sample:finance:f1 -->\n")
+    shown = harbor_strip_canary(instruction)
+    assert "canary" not in shown and "prbench:sample" not in shown
+    assert shown == (PKG / "task-template" / "instruction.md").read_text()
 
 
 def test_task_ids_limit_and_overwrite(tmp_path, fake_data, capsys):
@@ -455,15 +477,43 @@ def test_transient_judge_errors_are_retried(graded_task):
     assert json.loads(graded_task.reward.read_text())["reward"] == 1.0
 
 
-def test_empty_judge_output_counts_as_not_met_as_upstream(graded_task):
+def test_blank_judge_output_is_retried_and_then_fails_the_verifier(graded_task):
     graded_task.judge.create = lambda model, input, **kwargs: (
         graded_task.judge.prompts.append(input)
-        or types.SimpleNamespace(output_text="", model=model)
+        or types.SimpleNamespace(output_text="", model=model, status="completed")
     )
     graded_task.response.write_text("mentions X and mentions Y")
+    assert grader.main() == 1
+    assert not graded_task.reward.exists()
+    # every criterion is tried MAX_RETRIES times before the verifier gives up
+    assert len(graded_task.judge.prompts) == 3 * grader.MAX_RETRIES
+
+
+def test_an_incomplete_judge_response_does_not_raise_the_score(graded_task):
+    """An incomplete response with no text on the negative criterion used to read
+    as "not met", which lifts the score (reproduced in review); now it is retried."""
+    calls = {"negative": 0}
+
+    def incomplete_once_on_negative(model, input, **kwargs):
+        if "# Rubric item\ninvents a statute" in input and not calls["negative"]:
+            calls["negative"] += 1
+            return types.SimpleNamespace(
+                output_text="", model=model, status="incomplete"
+            )
+        if "# Rubric item\ninvents a statute" in input:
+            text = json.dumps({"explanation": "fake", "criteria_met": True})
+            return types.SimpleNamespace(
+                output_text=text, model=model, status="completed"
+            )
+        return FakeJudge.create(graded_task.judge, model, input, **kwargs)
+
+    graded_task.judge.create = incomplete_once_on_negative
+    graded_task.response.write_text("mentions X and mentions Y")
     assert grader.main() == 0
-    assert json.loads(graded_task.reward.read_text())["score"] == 0.0
-    assert len(graded_task.judge.prompts) == 3
+    grading = json.loads(graded_task.grading.read_text())
+    assert [i["criteria_met"] for i in grading["items"]] == [True, True, True]
+    assert grading["items"][2]["attempts"] == 2
+    assert json.loads(graded_task.reward.read_text())["score"] == pytest.approx(6 / 12)
 
 
 def test_rejected_key_or_model_is_not_retried(graded_task):
@@ -506,6 +556,18 @@ def test_rejected_request_counts_as_not_met_as_upstream(graded_task):
     )
     assert grading["rejected_judge_requests"] == 1
     assert "judge_error" not in grading["items"][0]
+
+
+def test_every_criterion_rejected_fails_the_verifier(graded_task):
+    def reject(model, input, **kwargs):
+        error = RuntimeError("unsupported value: reasoning.effort")
+        error.status_code = 400
+        raise error
+
+    graded_task.judge.create = reject
+    graded_task.response.write_text("mentions X")
+    assert grader.main() == 1
+    assert not graded_task.reward.exists()
 
 
 def test_exhausted_judge_retries_fail_the_verifier_without_a_reward(graded_task):

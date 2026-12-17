@@ -225,8 +225,10 @@ class PRBenchAdapter:
         toml = task_dir / "task.toml"
         toml.write_text(fill(toml.read_text(), values))
         instruction = task_dir / "instruction.md"
+        # The canaries go first: Harbor strips leading canary lines before the
+        # agent sees the instruction (harbor.models.task.task.strip_canary).
         canary = "".join(f"<!-- canary: {c} -->\n" for c in task["canaries"])
-        instruction.write_text(instruction.read_text() + "\n" + canary)
+        instruction.write_text(canary + "\n" + instruction.read_text())
         (task_dir / "environment" / "conversation.md").write_text(
             render_conversation(messages) + "\n"
         )
