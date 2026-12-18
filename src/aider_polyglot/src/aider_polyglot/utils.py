@@ -29,6 +29,8 @@ def copy_relative(src_root: Path, relpath: str, dest_root: Path) -> None:
         import shutil
 
         shutil.copy2(src, dest)
+    else:
+        raise FileNotFoundError(f"Declared path not found: {src}")
 
 
 def fix_cmake_exercise_name(content: str, exercise_name: str) -> str:

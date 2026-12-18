@@ -460,10 +460,11 @@ class AiderPolyglotAdapter:
         if task.example_files:
             for rel in task.example_files:
                 p = task.exercise_path / rel
-                if p.exists():
-                    examples.append(p)
-                else:
-                    print(f"[adapter] WARN example not found: {p}")
+                if not p.is_file():
+                    raise FileNotFoundError(
+                        f"Declared example file not found for {task.task_id}: {p}"
+                    )
+                examples.append(p)
             return examples
 
         meta_dir = task.exercise_path / ".meta"
@@ -546,6 +547,12 @@ class AiderPolyglotAdapter:
             # name would overwrite each other.
             raise ValueError(
                 f"Example files share a basename in {task.task_id}: {duplicates}"
+            )
+        dsts = [dst_rel.as_posix() for _src_abs, dst_rel in mapping]
+        dup_dsts = sorted({d for d in dsts if dsts.count(d) > 1})
+        if dup_dsts:
+            raise ValueError(
+                f"Example files map to the same destination in {task.task_id}: {dup_dsts}"
             )
         for src_abs, _dst_rel in mapping:
             shutil.copy2(src_abs, files_dir / src_abs.name)
