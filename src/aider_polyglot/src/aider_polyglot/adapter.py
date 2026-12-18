@@ -17,6 +17,7 @@ if __package__ in (None, ""):
         get_dependency_install_commands,
         get_dockerfile_content,
         get_test_command_with_test_dir,
+        get_test_staging_commands,
         load_template,
     )
 else:
@@ -27,6 +28,7 @@ else:
         get_dependency_install_commands,
         get_dockerfile_content,
         get_test_command_with_test_dir,
+        get_test_staging_commands,
         load_template,
     )
 
@@ -437,6 +439,7 @@ class AiderPolyglotAdapter:
         content = template.format(
             language=task.language,
             exercise_name=task.exercise_name,
+            test_staging=get_test_staging_commands(task.language),
             test_command_with_test_dir=get_test_command_with_test_dir(task.language),
             dependency_install=get_dependency_install_commands(task.language),
         )

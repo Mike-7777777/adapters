@@ -11,10 +11,12 @@ echo "Language: {language}"
 echo "Exercise: {exercise_name}"
 echo "Test directory: $TEST_DIR"
 
+mkdir -p /logs/verifier
+rm -rf /logs/verifier/reward.txt /logs/verifier/reward.json
+
 if [ ! -d "$TEST_DIR" ]; then
-    echo "ERROR: TEST_DIR $TEST_DIR does not exist"
-    echo 0 > /logs/verifier/reward.txt
-    exit 0
+    echo "ERROR: TEST_DIR $TEST_DIR does not exist" >&2
+    exit 1
 fi
 
 {dependency_install}
@@ -31,24 +33,44 @@ if [ "{language}" = "java" ]; then
         echo "systemProp.org.gradle.daemon=false" >> gradle/wrapper/gradle-wrapper.properties
     fi
 
-    # Remove @Disabled(...) annotations. aider's harness uses this pattern plus a
-    # trailing \s*\n, so it deletes the line where this leaves it blank.
-    if [ -d "$TEST_DIR" ]; then
-        find "$TEST_DIR" -type f -name "*.java" -print0 \
-          | xargs -0 -I {{}} sed -i -E 's/@Disabled\([^)]*\)//g' "{{}}" || true
-    fi
-
-    # Merge test sources and editor helpers into /app/src/**
+    # Stage test sources into /app/src/test/java first, then remove @Disabled(...)
+    # annotations on the staged copies (leaving $TEST_DIR unmodified, as aider's
+    # benchmark.py does). aider's pattern includes a trailing \s*\n, so it deletes
+    # the line where this leaves it blank.
+    rm -rf /app/src/test/java
     mkdir -p /app/src/main/java /app/src/test/java
 
     if [ -d "$TEST_DIR/src/test/java" ]; then
         echo "Copying tests: $TEST_DIR/src/test/java -> /app/src/test/java"
         cp -r "$TEST_DIR/src/test/java/." /app/src/test/java/
     fi
+    (
+        shopt -s nullglob
+        for f in "$TEST_DIR"/*Test.java; do
+            [ -f "$f" ] || continue
+            cp "$f" /app/src/test/java/
+        done
+    )
+
+    if [ -z "$(find /app/src/test/java -type f -name '*.java' -print -quit)" ]; then
+        echo "ERROR: No Java test files found under $TEST_DIR" >&2
+        exit 1
+    fi
+    find /app/src/test/java -type f -name "*.java" -exec chmod u+w {{}} +
+    find /app/src/test/java -type f -name "*.java" -exec sed -i -E 's/@Disabled\([^)]*\)//g' {{}} +
 
     if [ -d "$TEST_DIR/src/main/java" ]; then
         echo "Copying helpers: $TEST_DIR/src/main/java -> /app/src/main/java"
-        cp -r "$TEST_DIR/src/main/java/." /app/src/main/java/
+        (
+            cd "$TEST_DIR/src/main/java"
+            find . -type f -exec bash -euo pipefail -c '
+                for rel in "$@"; do
+                    rm -rf "/app/src/main/java/$rel"
+                    mkdir -p "$(dirname "/app/src/main/java/$rel")"
+                    cp "$rel" "/app/src/main/java/$rel"
+                done
+            ' _ {{}} +
+        )
     fi
 
     if [ -d "$TEST_DIR/src/main/resources" ]; then
@@ -60,18 +82,9 @@ if [ "{language}" = "java" ]; then
 elif [ "{language}" = "go" ]; then
     echo "Setting up Go test environment..."
 
-    if [ -d "$TEST_DIR" ]; then
-        echo "Copying Go tests from $TEST_DIR -> /app"
-        find "$TEST_DIR" -maxdepth 1 -type f -name "*_test.go" -print0 \
-          | xargs -0 -I {{}} cp "{{}}" /app/ 2>/dev/null || true
-
-        echo "Copying Go helper sources from $TEST_DIR -> /app"
-        find "$TEST_DIR" -maxdepth 1 -type f -name "*.go" ! -name "*_test.go" -print0 \
-          | xargs -0 -I {{}} cp -n "{{}}" /app/ 2>/dev/null || true
-
-        if [ -d "$TEST_DIR/testdata" ]; then
-            cp -r "$TEST_DIR/testdata" /app/ 2>/dev/null || true
-        fi
+    if [ -d "$TEST_DIR/testdata" ]; then
+        rm -rf /app/testdata
+        cp -r "$TEST_DIR/testdata" /app/testdata
     fi
 
 # --- Rust setup -------------------------------------------------------------
@@ -93,11 +106,15 @@ elif [ "{language}" = "javascript" ]; then
     fi
 fi
 
+{test_staging}
+
 echo "Running tests for {exercise_name} ({language})"
 set +e
 # Subshell: the per-language commands `exit` on failure (C++ build or test
 # failure, a missing Cargo.toml or Gradle build), which would otherwise end
-# this script before the reward below is written.
+# this script before the reward below is written. Verifier test staging and
+# annotation rewrites run above under `set -Eeuo pipefail`, so staging errors
+# abort before reaching this subshell.
 (
 {test_command_with_test_dir}
 )
@@ -116,6 +133,8 @@ else
     echo "✗ Tests failed with exit code: $exit_code"
 fi
 
+mkdir -p /logs/verifier
+rm -rf /logs/verifier/reward.txt /logs/verifier/reward.json
 if [ $exit_code -eq 0 ]; then
   echo 1 > /logs/verifier/reward.txt
 else

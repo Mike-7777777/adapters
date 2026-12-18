@@ -211,13 +211,141 @@ ENV CC=gcc"""
     )
 
 
-def get_test_command_with_test_dir(language: str) -> str:
-    """Return a shell snippet that runs tests using $TEST_DIR (per language)."""
+def get_test_staging_commands(language: str) -> str:
+    """Return a fail-closed shell snippet that stages tests from $TEST_DIR into /app."""
     if language == "python":
-        return """# Copy Python test files to workspace and run tests
+        return """# Copy Python test files to workspace
 echo "Copying Python test files to workspace..."
-find $TEST_DIR -name "*test*.py" -exec cp {} . \\; 2>/dev/null || echo "No Python test files found"
-echo "Running Python tests..."
+(
+    shopt -s nullglob
+    staged=0
+    for f in "$TEST_DIR"/*test*.py; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        rm -rf "./$base"
+        cp "$f" "./$base"
+        staged=$((staged + 1))
+    done
+    if [ "$staged" -eq 0 ]; then
+        echo "ERROR: No Python test files found in $TEST_DIR" >&2
+        exit 1
+    fi
+)"""
+
+    if language == "java":
+        return "# Java tests and helpers are staged in the Java setup section above"
+
+    if language == "javascript":
+        return r"""# Copy JavaScript test files to workspace and enable xtest(
+echo "Copying JavaScript test files to workspace..."
+# Exercism ships all-but-the-first test as xtest( (jest-skipped). Enable them with the rewrite
+# aider's benchmark/npm-test.sh uses; like aider, leave xit( and test.skip( skipped.
+(
+    shopt -s nullglob
+    staged=0
+    for f in "$TEST_DIR"/*.js; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        case "$base" in
+            *test*.js|*spec*.js) ;;
+            *) continue ;;
+        esac
+        rm -rf "./$base"
+        cp "$f" "./$base"
+        chmod u+w "./$base"
+        sed -i 's/\bxtest(/test(/g' "./$base"
+        staged=$((staged + 1))
+    done
+    if [ "$staged" -eq 0 ]; then
+        echo "ERROR: No JS test files found in $TEST_DIR" >&2
+        exit 1
+    fi
+)"""
+
+    if language == "go":
+        return """# Copy Go test files and read-only helpers to workspace
+echo "Copying Go test files to workspace..."
+(
+    shopt -s nullglob
+    staged=0
+    for f in "$TEST_DIR"/*.go; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        rm -rf "./$base"
+        cp "$f" "./$base"
+        case "$base" in
+            *_test.go) staged=$((staged + 1)) ;;
+        esac
+    done
+    if [ "$staged" -eq 0 ]; then
+        echo "ERROR: No Go test files found in $TEST_DIR" >&2
+        exit 1
+    fi
+)"""
+
+    if language == "rust":
+        return """# Copy Rust test files to workspace
+echo "Copying Rust test files to workspace..."
+(
+    shopt -s nullglob
+    staged=0
+    for f in "$TEST_DIR"/*test*.rs; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        mkdir -p src
+        rm -rf "src/$base"
+        cp "$f" "src/$base"
+        staged=$((staged + 1))
+    done
+    if [ -d "$TEST_DIR/tests" ]; then
+        rm -rf tests
+        mkdir -p tests
+        cp -r "$TEST_DIR/tests/." tests/
+        if [ -n "$(find tests -type f -name '*.rs' -print -quit)" ]; then
+            staged=$((staged + 1))
+        fi
+    fi
+    if [ "$staged" -eq 0 ]; then
+        echo "ERROR: No Rust test files found in $TEST_DIR" >&2
+        exit 1
+    fi
+)"""
+
+    if language == "cpp":
+        return """# Copy C++ test files to workspace
+echo "Copying C++ test files to workspace..."
+(
+    shopt -s nullglob
+    staged=0
+    for f in "$TEST_DIR"/*.cpp "$TEST_DIR"/*.hpp "$TEST_DIR"/*.h; do
+        [ -f "$f" ] || continue
+        base="$(basename "$f")"
+        rm -rf "./$base"
+        cp "$f" "./$base"
+        case "$base" in
+            *test*.cpp|*test*.hpp|*Test*.cpp) staged=$((staged + 1)) ;;
+        esac
+    done
+    if [ -d "$TEST_DIR/test" ]; then
+        echo "Copying test framework directory (preserving structure)..."
+        rm -rf test
+        mkdir -p test
+        cp -r "$TEST_DIR/test/." test/
+    fi
+    if [ "$staged" -eq 0 ]; then
+        echo "ERROR: No C++ test files found in $TEST_DIR" >&2
+        exit 1
+    fi
+    echo "Test files copied successfully"
+)"""
+
+    return "# No test staging defined for this language"
+
+
+def get_test_command_with_test_dir(language: str) -> str:
+    """Return a shell snippet that runs the candidate build and test suite."""
+    if language == "python":
+        return """echo "Running Python tests..."
 if command -v pytest >/dev/null 2>&1; then
     python3 -m pytest . -v --tb=short
 else
@@ -226,23 +354,8 @@ else
 fi"""
 
     if language == "java":
-        return r"""
-echo "Running Java tests..."
-
-# If a task still ships tests under $TEST_DIR/src/test/java, copy ONLY those into /app/src/test/java
-if [ -d "$TEST_DIR/src/test/java" ]; then
-    mkdir -p src/test/java
-    # preserve package structure; copy contents only
-    cp -r "$TEST_DIR/src/test/java/." src/test/java/ 2>/dev/null || true
-fi
-
-# If there are any root-level *Test.java files, copy them into the test tree
-find "$TEST_DIR" -maxdepth 1 -type f -name "*Test.java" -print0 | xargs -0 -I {} sh -c '
-  mkdir -p src/test/java
-  cp "{}" src/test/java/
-' 2>/dev/null || true
-
-# Run the tests with Gradle if available
+        return """echo "Running Java tests..."
+# Run the tests with Gradle if available (tests were staged and enabled above)
 if [ -f "./gradlew" ]; then
     ./gradlew test --no-daemon --console=plain
 elif [ -f "build.gradle" ]; then
@@ -253,50 +366,31 @@ else
 fi"""
 
     if language == "javascript":
-        return r"""# Copy JavaScript test files to workspace and run tests
-echo "Copying JavaScript test files to workspace..."
-find $TEST_DIR -name "*test*.js" -o -name "*spec*.js" | xargs -I {} cp {} . 2>/dev/null || echo "No JS test files found"
-
-# Exercism ships all-but-the-first test as xtest( (jest-skipped). Enable them with the rewrite
-# aider's benchmark/npm-test.sh uses; like aider, leave xit( and test.skip( skipped.
-for f in *spec*.js *test*.js; do [ -f "$f" ] && sed -i 's/\bxtest(/test(/g' "$f"; done
-
-echo "Running JavaScript tests..."
+        return """echo "Running JavaScript tests..."
 if [ -f "package.json" ] && grep -q "jest" package.json; then
     npm test
 elif command -v jest >/dev/null 2>&1; then
     jest
 else
     echo "No test runner found, trying Node.js directly..."
+    rc=0
     for test_file in *test*.js *spec*.js; do
-        [ -f "$test_file" ] && node "$test_file"
+        if [ -f "$test_file" ]; then
+            node "$test_file" || rc=$?
+        fi
     done
+    exit $rc
 fi"""
 
     if language == "go":
-        return """# Copy Go test files to workspace and run tests
-echo "Copying Go test files to workspace..."
-# Copy *_test.go
-find "$TEST_DIR" -name "*_test.go" -exec cp {} . \\; 2>/dev/null || echo "No Go test files found"
-# Also copy top-level helper .go files that tests depend on (e.g., cases.go)
-find "$TEST_DIR" -maxdepth 1 -type f -name "*.go" ! -name "*_test.go" -exec cp {} . \\; 2>/dev/null || true
-
-echo "Running Go tests..."
+        return """echo "Running Go tests..."
 if [ -f "go.mod" ]; then
     go mod tidy
 fi
 go test -v ./..."""
 
     if language == "rust":
-        return """# Copy Rust test files to workspace and run tests
-echo "Copying Rust test files to workspace..."
-find $TEST_DIR -name "*test*.rs" -exec cp {} src/ \\; 2>/dev/null || echo "No Rust test files in root"
-if [ -d "$TEST_DIR/tests" ]; then
-    mkdir -p tests 2>/dev/null || true
-    cp -r $TEST_DIR/tests/* tests/ 2>/dev/null || echo "No test directory to copy"
-fi
-
-echo "Running Rust tests..."
+        return """echo "Running Rust tests..."
 if [ -f "Cargo.toml" ]; then
     # --include-ignored: Exercism marks all-but-the-first test #[ignore] by default; without this
     # only the first runs (false pass). Parity with aider's benchmark.py (`cargo test -- --include-ignored`).
@@ -307,24 +401,7 @@ else
 fi"""
 
     if language == "cpp":
-        return """# Copy C++ test files and build with CMake
-echo "Copying C++ test files to workspace..."
-if [ -d "$TEST_DIR" ]; then
-    find $TEST_DIR -maxdepth 1 -name "*test*.cpp" -o -name "*test*.hpp" -o -name "*Test*.cpp" | xargs -I {} cp {} . 2>/dev/null || echo "No main test files found"
-    find $TEST_DIR -maxdepth 1 -name "*.hpp" -o -name "*.h" | xargs -I {} cp {} . 2>/dev/null || echo "No header files found"
-    if [ -d "$TEST_DIR/test" ]; then
-        echo "Copying test framework directory (preserving structure)..."
-        mkdir -p test
-        cp -r "$TEST_DIR/test"/* test/ 2>/dev/null || echo "No files in test subdirectory"
-    fi
-    find $TEST_DIR -name "*main*.cpp" -not -path "*/test/*" | xargs -I {} cp {} . 2>/dev/null || echo "No additional main files found"
-    echo "Test files copied successfully"
-else
-    echo "ERROR: TEST_DIR $TEST_DIR not found"
-    exit 1
-fi
-
-echo "Building and running C++ tests..."
+        return """echo "Building and running C++ tests..."
 if [ -f "CMakeLists.txt" ]; then
     echo "Using CMake build system..."
     mkdir -p build && cd build
