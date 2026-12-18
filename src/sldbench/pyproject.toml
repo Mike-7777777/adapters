@@ -9,6 +9,13 @@ authors = [
 requires-python = ">=3.11"
 dependencies = []
 
+[dependency-groups]
+dev = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pytest>=9.0.3",
+]
+
 [project.scripts]
 sldbench = "sldbench.main:main"
 
@@ -18,3 +25,6 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "sldbench"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

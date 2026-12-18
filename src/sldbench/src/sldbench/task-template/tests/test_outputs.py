@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 import importlib.util
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict
 
-import datasets
 import numpy as np
 import pandas as pd
 
@@ -14,6 +15,7 @@ LAW_PATH = Path("/app/law.py")
 
 # Benchmark configuration
 HUB_REPO_ID = "pkuHaowei/sldbench"
+HUB_REVISION = "721b846056f031737ff7fa72572c021324e3ec0e"
 TASK_NAME = "{task_name_placeholder}"
 
 # Task specific schema
@@ -126,41 +128,72 @@ def load_law_function():
 
 def write_reward(score: float):
     """Writes the final score to the log file."""
-    try:
-        REWARD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        with open(REWARD_OUTPUT_FILE, "w") as f:
-            f.write(str(score))
-        print(f"Reward written to {REWARD_OUTPUT_FILE}: {score}")
-    except Exception as e:
-        print(f"Failed to write reward file: {e}")
+    REWARD_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(REWARD_OUTPUT_FILE, "w", encoding="utf-8") as f:
+        f.write(str(score))
+    print(f"Reward written to {REWARD_OUTPUT_FILE}: {score}")
+
+
+def load_test_dataframe() -> pd.DataFrame:
+    """Load the pinned test split without leaving Hub or Arrow caches on disk."""
+    cache_env_vars = ("HF_HOME", "HF_HUB_CACHE", "HF_DATASETS_CACHE", "HF_XET_CACHE")
+    saved_env = {key: os.environ.get(key) for key in cache_env_vars}
+    with tempfile.TemporaryDirectory() as tmp_cache:
+        try:
+            for key in cache_env_vars:
+                os.environ[key] = tmp_cache
+            import datasets
+
+            test_data = datasets.load_dataset(
+                HUB_REPO_ID,
+                TASK_NAME,
+                revision=HUB_REVISION,
+                split="test",
+                cache_dir=tmp_cache,
+            )
+            df = test_data.to_pandas().copy(deep=True)
+            del test_data
+            return df
+        finally:
+            for key, old_val in saved_env.items():
+                if old_val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old_val
 
 
 # --- Main Execution ---
 
 if __name__ == "__main__":
+    print(f"Starting evaluation for task: {TASK_NAME}")
+
+    # Load verifier test data and schema outside the candidate error handler so
+    # cold-cache download or schema failures surface as verifier errors instead
+    # of writing -1.0.
+    df_test = load_test_dataframe()
+
+    schema = TASK_SCHEMA_MAP[TASK_NAME]
+    feature_cols = schema["feature_names"]
+    target_cols = schema["target_name"]
+    if isinstance(target_cols, str):
+        target_cols = [target_cols]
+
+    missing_test_cols = [
+        col for col in [*feature_cols, *target_cols] if col not in df_test.columns
+    ]
+    if missing_test_cols:
+        raise KeyError(f"Test dataset missing expected columns: {missing_test_cols}")
+
+    if "group" not in df_test.columns:
+        df_test["group"] = "all_data"
+
     final_r2 = -1.0  # Default failure score
 
     try:
-        print(f"Starting evaluation for task: {TASK_NAME}")
-
         # 1. Load the agent's law function
         law_func = load_law_function()
 
-        # 2. Load data and schema
-        test_data = datasets.load_dataset(HUB_REPO_ID, TASK_NAME, split="test")
-        df_test = test_data.to_pandas()
-
-        schema = TASK_SCHEMA_MAP[TASK_NAME]
-        feature_cols = schema["feature_names"]
-        target_cols = schema["target_name"]
-        if isinstance(target_cols, str):
-            target_cols = [target_cols]
-
-        # 3. Add 'group' column if missing
-        if "group" not in df_test.columns:
-            df_test["group"] = "all_data"
-
-        # 4. Process groups and collect predictions
+        # 2. Process groups and collect predictions
         all_y_true = []
         all_y_pred = []
 
@@ -189,7 +222,7 @@ if __name__ == "__main__":
             y_pred = pred_df[target_cols].values
             all_y_pred.append(y_pred)
 
-        # 5. Calculate Metrics
+        # 3. Calculate Metrics
         if not all_y_true:
             raise ValueError("No data processed")
 
@@ -210,6 +243,4 @@ if __name__ == "__main__":
         print(f"Evaluation crashed: {e}")
         final_r2 = -1.0
 
-    finally:
-        # Always write the result
-        write_reward(final_r2)
+    write_reward(final_r2)

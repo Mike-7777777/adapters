@@ -1,5 +1,8 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+
+mkdir -p /logs/verifier
+rm -rf /logs/verifier/reward.txt /logs/verifier/reward.json
 
 echo "---- LAW BEGIN ----"
 cat /app/law.py
@@ -10,4 +13,4 @@ cat /app/explain.md
 echo "---- EXPLAIN END ----"
 
 cd /tests
-python test_outputs.py
+python3 -P test_outputs.py
