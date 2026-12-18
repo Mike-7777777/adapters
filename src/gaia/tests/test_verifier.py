@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
-
-from adapter import TEMPLATE_DIR, GAIAAdapter
+from adapter import TEMPLATE_DIR, GAIAAdapter, GAIATask
 from run_adapter import records_to_tasks
 
 SCORER = TEMPLATE_DIR / "tests" / "gaia_scorer.py"
@@ -62,7 +62,11 @@ def render_task(tmp_path: Path, truth: str) -> tuple[Path, Path]:
 
 
 def run_in_sandbox(
-    script: Path, root: Path, check: bool = True, cwd: Path | None = None
+    script: Path,
+    root: Path,
+    check: bool = True,
+    cwd: Path | None = None,
+    timeout: int = 60,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a rendered task script with its container paths moved under root."""
     text = script.read_text(encoding="utf-8")
@@ -73,7 +77,7 @@ def run_in_sandbox(
     ):
         text = text.replace(container_path, str(host_path))
     # check=True: test.sh must exit 0 whatever the verdict.
-    return subprocess.run(["bash", "-c", text], check=check, cwd=cwd, timeout=60)
+    return subprocess.run(["bash", "-c", text], check=check, cwd=cwd, timeout=timeout)
 
 
 def reward(root: Path) -> str:
@@ -122,6 +126,76 @@ def test_test_sh_reports_an_error_when_it_cannot_grade(
     # No reward file and a non-zero exit: Harbor records a verifier error, not a 0.
     assert result.returncode != 0
     assert not any(path.exists() for path in stale)
+
+
+@pytest.mark.parametrize("blank_reference", ["", "   \n\t  "])
+@pytest.mark.parametrize("submission", ["", "   \n", "Paris", None])
+def test_test_sh_reports_an_error_when_expected_answer_is_blank(
+    tmp_path: Path, blank_reference: str, submission: str | None
+) -> None:
+    task_dir, root = render_task(tmp_path, "Paris")
+    (task_dir / "tests" / "expected_answer.txt").write_text(
+        blank_reference, encoding="utf-8"
+    )
+    if submission is not None:
+        (root / "app" / "answer.txt").write_text(submission, encoding="utf-8")
+    stale = [
+        root / "logs" / "verifier" / name for name in ("reward.txt", "reward.json")
+    ]
+    stale[0].parent.mkdir(parents=True)
+    for path in stale:
+        path.write_text("1")
+    result = run_in_sandbox(task_dir / "tests" / "test.sh", root, check=False)
+    assert result.returncode != 0
+    assert not any(path.exists() for path in stale)
+
+
+def test_test_sh_rejects_symlink_answer_pointing_into_tests(tmp_path: Path) -> None:
+    task_dir, root = render_task(tmp_path, "Paris")
+    # In a shared container an agent can plant a dangling symlink to /tests/expected_answer.txt
+    # before Harbor mounts /tests for grading.
+    (root / "app" / "answer.txt").symlink_to(root / "tests" / "expected_answer.txt")
+    run_in_sandbox(task_dir / "tests" / "test.sh", root)
+    assert reward(root) == "0"
+
+
+def test_test_sh_rejects_non_regular_or_oversized_answer_file(tmp_path: Path) -> None:
+    task_dir, root = render_task(tmp_path / "fifo", "Paris")
+    os.mkfifo(root / "app" / "answer.txt")
+    run_in_sandbox(task_dir / "tests" / "test.sh", root, timeout=5)
+    assert reward(root) == "0"
+
+    # Without the 1 MiB cap, question_scorer strips trailing whitespace and scores "1".
+    task_dir2, root2 = render_task(tmp_path / "oversized", "Paris")
+    (root2 / "app" / "answer.txt").write_bytes(b"Paris" + b" " * 1_048_572)
+    run_in_sandbox(task_dir2 / "tests" / "test.sh", root2)
+    assert reward(root2) == "0"
+
+    # Non-UTF-8 bytes under 1 MiB on disk expand to 3-byte U+FFFD on decode; the
+    # raw-byte cap must still let a <1 MiB file reach question_scorer cleanly.
+    task_dir3, root3 = render_task(tmp_path / "raw_under_cap", "Paris\ufffd" * 1)
+    (root3 / "app" / "answer.txt").write_bytes(b"Paris\xff" + b" " * 600_000)
+    run_in_sandbox(task_dir3 / "tests" / "test.sh", root3)
+    assert reward(root3) == "1"
+
+
+@pytest.mark.parametrize(
+    ("task_id", "question", "answer"),
+    [
+        ("", "Q?", "Paris"),
+        ("stub", "   ", "Paris"),
+        ("stub", "Q?", ""),
+        ("stub", "Q?", "   \n"),
+    ],
+)
+def test_generate_task_rejects_blank_required_fields(
+    tmp_path: Path, task_id: str, question: str, answer: str
+) -> None:
+    adapter = GAIAAdapter(output_dir=tmp_path / "tasks")
+    with pytest.raises(ValueError, match="cannot be empty"):
+        adapter.generate_task(
+            GAIATask(task_id=task_id, question=question, answer=answer, level=1)
+        )
 
 
 def test_test_sh_ignores_cached_bytecode_for_the_scorer(tmp_path: Path) -> None:

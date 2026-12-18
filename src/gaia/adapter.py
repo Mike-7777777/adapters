@@ -59,6 +59,14 @@ class GAIAAdapter:
 
     def generate_task(self, task: GAIATask, overwrite: bool = False) -> Path | None:
         """Generate a single Harbor task directory from a GAIA task."""
+        for field, value in (
+            ("task_id", task.task_id),
+            ("question", task.question),
+            ("answer", task.answer),
+        ):
+            if value is None or not str(value).strip():
+                raise ValueError(f"Field '{field}' cannot be empty")
+
         task_dir = self.output_dir / task.task_id
 
         if task_dir.exists():
