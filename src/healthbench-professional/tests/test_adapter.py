@@ -327,6 +327,12 @@ def test_adapter_rejects_an_unknown_split(tmp_path):
         adapter_module.HealthBenchProfessionalAdapter(tmp_path, split="lite")
 
 
+def test_rerun_ids_file_holds_53_unique_task_ids():
+    ids = (Path(__file__).parents[1] / "rerun_ids.txt").read_text().split()
+    assert len(ids) == 53 and len(set(ids)) == 53
+    assert all(len(i) == 32 and set(i) <= set("0123456789abcdef") for i in ids)
+
+
 @pytest.mark.parametrize(
     ("second", "healthbench_score"),
     [({"reward": 0.0, "score": -0.3}, 0.36), ({"reward": 1.0, "score": 1.4}, 1.0)],
