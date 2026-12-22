@@ -86,70 +86,122 @@ def format_runs(runs) -> str:
     return ", ".join(str(r) for r in runs)
 
 
+_TERMINAL_BENCH_NOTES_RE = re.compile(
+    r"\bterminal[- ]?bench\b|(?<!\d)(?<!\d )\btb\b",
+    re.IGNORECASE,
+)
+
+
+def _has_value(value) -> bool:
+    """Return True when a metric field carries an actual score or run list (0 counts)."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        return any(_has_value(item) for item in value)
+    return True
+
+
+def _populated_value_keys(metric_dict: dict) -> list[str]:
+    """Return canonical value keys that carry a summary value or non-empty run list."""
+    seen: list[str] = []
+    for k in metric_dict:
+        if k in SKIP_METRIC_KEYS:
+            continue
+        if k in KNOWN_VALUE_KEYS:
+            base = k
+        elif k.endswith("_runs"):
+            base = k[: -len("_runs")]
+        elif k.endswith("_trials"):
+            base = k[: -len("_trials")]
+        else:
+            continue
+        if base not in KNOWN_VALUE_KEYS or base in seen:
+            continue
+        if _has_value(metric_dict.get(base)) or _has_value(
+            metric_dict.get(find_runs_key(metric_dict, base))
+        ):
+            seen.append(base)
+    return seen
+
+
 def detect_sides(metric_dict: dict) -> tuple[str, str, str, str]:
     """Detect source and target keys from a metric entry.
 
     Returns (source_label, source_value_key, target_label, target_value_key).
     The 'target' is preferentially 'harbor'; the 'source' is the other side.
     """
-    value_keys = []
-    for k in metric_dict:
-        if k in SKIP_METRIC_KEYS:
-            continue
-        if k in KNOWN_RUNS_KEYS:
-            continue
-        if k in KNOWN_VALUE_KEYS:
-            value_keys.append(k)
+    value_keys = _populated_value_keys(metric_dict)
+    if not value_keys:
+        value_keys = [
+            k
+            for k in metric_dict
+            if k not in SKIP_METRIC_KEYS
+            and k not in KNOWN_RUNS_KEYS
+            and k in KNOWN_VALUE_KEYS
+        ]
 
-    if len(value_keys) == 2:
+    if len(value_keys) >= 2:
         if "harbor" in value_keys:
             target = "harbor"
-            source = [k for k in value_keys if k != "harbor"][0]
+            others = [k for k in value_keys if k != "harbor"]
+            source = "tb_adapter" if "tb_adapter" in others else others[0]
         elif "tb_adapter" in value_keys:
             target = "tb_adapter"
             source = [k for k in value_keys if k != "tb_adapter"][0]
         else:
-            source, target = sorted(value_keys)
+            source, target = sorted(value_keys)[:2]
         return source, source, target, target
     elif len(value_keys) == 1:
         k = value_keys[0]
         if k == "harbor":
-            return "original", "original", "harbor", "harbor"
+            return "", "", "harbor", "harbor"
         return k, k, "", ""
     else:
         return "original", "original", "harbor", "harbor"
 
 
 def find_runs_key(metric_dict: dict, label: str) -> str:
-    """Find the runs/trials key for a given side label."""
-    for suffix in ("_runs", "_trials"):
-        key = label + suffix
-        if key in metric_dict:
+    """Find the runs/trials key for a given side label, preferring one with values."""
+    if not label:
+        return ""
+    present = [label + suffix for suffix in ("_runs", "_trials") if (label + suffix) in metric_dict]
+    for key in present:
+        if _has_value(metric_dict.get(key)):
             return key
-    return ""
+    return present[0] if present else ""
 
 
-def _infer_parity_between(entry: dict) -> str:
-    """Infer parity_between from metric keys and notes when field is missing."""
-    metrics = entry.get("metrics", [])
-    if not metrics:
-        return "harbor adapter x original"
+def _infer_parity_between(entry: dict, metric: dict | None = None) -> str:
+    """Infer parity_between from populated metric sides and notes when field is missing."""
+    if metric is None:
+        metrics = entry.get("metrics", [])
+        if not metrics:
+            return "harbor adapter x original"
+        metric = metrics[0]
 
-    first_metric = metrics[0]
-    has_tb = any(k.startswith("tb_adapter") for k in first_metric)
-    has_harbor = any(k.startswith("harbor") for k in first_metric)
-    has_original = any(k.startswith("original") for k in first_metric)
+    populated = set(_populated_value_keys(metric))
+    has_tb = "tb_adapter" in populated
+    has_harbor = "harbor" in populated
+    has_original = any(k.startswith("original") for k in populated)
 
-    notes = (entry.get("notes") or "").lower()
+    notes = entry.get("notes") if isinstance(entry.get("notes"), str) else ""
 
     if has_tb and has_harbor:
         return "harbor adapter x terminal-bench adapter"
     if has_tb and has_original:
         return "terminal-bench adapter x original"
     if has_harbor and has_original:
-        if "terminal" in notes or "tb" in notes:
+        if _TERMINAL_BENCH_NOTES_RE.search(notes):
             return "harbor adapter x terminal-bench adapter"
         return "harbor adapter x original"
+    if has_harbor:
+        return "harbor adapter only"
+    if has_tb:
+        return "terminal-bench adapter only"
+    if has_original:
+        return "original only"
 
     return "harbor adapter x original"
 
@@ -172,9 +224,10 @@ def process_adapter(adapter_dir: Path) -> list[dict]:
     rows = []
     for entry in data:
         adapter_name = entry.get("adapter_name", adapter_dir.name)
-        parity_between = entry.get("parity_between", "")
-        if not parity_between:
-            parity_between = _infer_parity_between(entry)
+        raw_parity_between = entry.get("parity_between")
+        explicit_parity_between = (
+            raw_parity_between.strip() if isinstance(raw_parity_between, str) else ""
+        )
         adapter_pr_list = entry.get("adapter_pr", [])
         adapter_pr = adapter_pr_list[0] if adapter_pr_list else ""
         num_runs = entry.get("number_of_runs") or entry.get("number_of_trials", "")
@@ -183,6 +236,9 @@ def process_adapter(adapter_dir: Path) -> list[dict]:
         agent = entry.get("agent", "")
         for metric in entry.get("metrics", []):
             metric_name = metric.get("metric", "")
+            parity_between = explicit_parity_between or _infer_parity_between(
+                entry, metric
+            )
 
             source_label, source_vk, target_label, target_vk = detect_sides(metric)
 
