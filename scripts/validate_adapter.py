@@ -5,8 +5,8 @@ Checks adapter directories against the Harbor adapter template requirements.
 In this repo adapters live under ``src/<adapter>/``.
 Adapter contract v1: see ``docs/adapters.mdx`` for versioning and stable IDs.
 ADP-CLI is reviewed semantically; ADP-AUTHORS, ADP-SCRIPTS, ADP-PARITY,
-ADP-COST, and ADP-README have partial structural checks here. ADP-STATS
-requires recomputation from run data (also covered by documentation tests).
+ADP-STATS, ADP-COST, and ADP-README have structural and deterministic checks
+here (via ``parity_stats`` for parity arithmetic and range overlap).
 
 Usage:
     python scripts/validate_adapter.py src/dabstep src/swebench
@@ -17,12 +17,35 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
+from decimal import Decimal
 import json
 import re
 import sys
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+
+if __package__:
+    from .parity_stats import (
+        AdapterParityAudit,
+        MAX_ABS_EXPONENT,
+        ParityDiagnostic,
+        audit_parity_data,
+        format_inline_code,
+        hash_canonical_value,
+        load_json_exact,
+    )
+else:
+    from parity_stats import (
+        AdapterParityAudit,
+        MAX_ABS_EXPONENT,
+        ParityDiagnostic,
+        audit_parity_data,
+        format_inline_code,
+        hash_canonical_value,
+        load_json_exact,
+    )
 
 CONTRACT_VERSION = 1
 
@@ -37,6 +60,7 @@ class Finding:
     message: str
     file: str | None = None
     line: int | None = None
+    key: str | None = None
 
 
 @dataclass
@@ -46,6 +70,7 @@ class AdapterReport:
     passed: list[str] = field(default_factory=list)
     # Errors the adapter already has at the baseline; reported, but not failing.
     preexisting: list[Finding] = field(default_factory=list)
+    parity_audit: AdapterParityAudit | None = None
 
     @property
     def errors(self) -> list[Finding]:
@@ -62,8 +87,9 @@ class AdapterReport:
         *,
         file: str | None = None,
         line: int | None = None,
+        key: str | None = None,
     ) -> None:
-        self.findings.append(Finding("error", check, message, file, line))
+        self.findings.append(Finding("error", check, message, file, line, key))
 
     def warning(
         self,
@@ -72,8 +98,9 @@ class AdapterReport:
         *,
         file: str | None = None,
         line: int | None = None,
+        key: str | None = None,
     ) -> None:
-        self.findings.append(Finding("warning", check, message, file, line))
+        self.findings.append(Finding("warning", check, message, file, line, key))
 
     def ok(self, check: str) -> None:
         self.passed.append(check)
@@ -92,17 +119,61 @@ def _find_line(path: Path, pattern: str) -> int | None:
     return None
 
 
-def _json_key_lines(text: str) -> dict[tuple, int]:
-    """Locate fields by JSON path so repeated names retain their own locations."""
+def _json_key_lines(
+    text: str, *, max_depth: int = 4, max_entries: int = 100_000
+) -> dict[tuple, int]:
+    """Locate schema fields by JSON path up to ``max_depth`` using pre-indexed newlines.
+
+    Bounds path depth and entry count so deep/wide inputs cannot cause quadratic
+    path-tuple memory amplification.
+    """
     decoder = json.JSONDecoder()
-    lines = {}
+    lines: dict[tuple, int] = {}
+    newlines = [i for i, ch in enumerate(text) if ch == "\n"]
+    ws_re = re.compile(r"\s*")
 
-    def whitespace(pos):
-        return re.compile(r"\s*").match(text, pos).end()
+    def line_of(pos: int) -> int:
+        return bisect_right(newlines, pos - 1) + 1 if pos > 0 else 1
 
-    def visit(pos, path):
+    def whitespace(pos: int) -> int:
+        return ws_re.match(text, pos).end()
+
+    def skip_value(pos: int) -> int:
+        ch = text[pos]
+        if ch not in "{[":
+            return decoder.raw_decode(text, pos)[1]
+        depth = 0
+        in_str = False
+        esc = False
+        n = len(text)
+        i = pos
+        while i < n:
+            c = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            else:
+                if c == '"':
+                    in_str = True
+                elif c in "{[":
+                    depth += 1
+                elif c in "}]":
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+            i += 1
+        return n
+
+    def visit(pos: int, path: tuple) -> int:
         pos = whitespace(pos)
-        lines.setdefault(path, text.count("\n", 0, pos) + 1)
+        if len(lines) < max_entries:
+            lines.setdefault(path, line_of(pos))
+        if len(path) >= max_depth:
+            return skip_value(pos)
         if text[pos] == "{":
             pos = whitespace(pos + 1)
             while text[pos] != "}":
@@ -110,7 +181,8 @@ def _json_key_lines(text: str) -> dict[tuple, int]:
                 key, pos = decoder.raw_decode(text, pos)
                 pos = whitespace(pos) + 1  # colon
                 child = (*path, key)
-                lines[child] = text.count("\n", 0, start) + 1
+                if len(lines) < max_entries:
+                    lines[child] = line_of(start)
                 pos = whitespace(visit(pos, child))
                 if text[pos] == ",":
                     pos = whitespace(pos + 1)
@@ -126,7 +198,10 @@ def _json_key_lines(text: str) -> dict[tuple, int]:
             return pos + 1
         return decoder.raw_decode(text, pos)[1]
 
-    visit(0, ())
+    try:
+        visit(0, ())
+    except (RecursionError, ValueError, IndexError):
+        return {}
     return lines
 
 
@@ -183,23 +258,23 @@ def check_required_files(d: Path, r: AdapterReport) -> None:
     pkg = _find_src_package(d)
     if pkg is not None:
         # New src-layout (per adapters.mdx): src/<adapter_name>/{adapter,main}.py
-        r.ok(f"`src/{pkg.name}/` package exists")
+        r.ok(f"{format_inline_code(f'src/{pkg.name}/')} package exists")
         pkg_expected = d.name.replace("-", "_")
         if pkg.name != pkg_expected:
             r.warning(
                 "Package naming convention",
-                f"Expected `src/{pkg_expected}/` per adapters.mdx convention "
-                f"(dashes → underscores); found `src/{pkg.name}/`.",
+                f"Expected {format_inline_code(f'src/{pkg_expected}/')} per adapters.mdx convention "
+                f"(dashes → underscores); found {format_inline_code(f'src/{pkg.name}/')}.",
                 file=_rel(d, "src", pkg.name),
             )
         for rel_path in ("adapter.py", "main.py"):
             path = pkg / rel_path
             if path.is_file():
-                r.ok(f"`src/{pkg.name}/{rel_path}` exists")
+                r.ok(f"{format_inline_code(f'src/{pkg.name}/{rel_path}')} exists")
             else:
                 r.error(
                     "Required adapter file missing",
-                    f"Required file `src/{pkg.name}/{rel_path}` not found.",
+                    f"Required file {format_inline_code(f'src/{pkg.name}/{rel_path}')} not found.",
                     file=_rel(d, "src", pkg.name, rel_path),
                 )
     else:
@@ -239,7 +314,10 @@ def _template_script_extension(tpl: Path) -> str:
     """Read a literal environment OS without parsing unrendered TOML placeholders."""
     path = tpl / "task.toml"
     if path.is_file():
-        text = path.read_text()
+        try:
+            text = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            return "sh"
         section = re.search(
             r"^\s*\[environment\][^\S\n]*(?:#[^\n]*)?\n(.*?)(?=^\s*\[|\Z)",
             text,
@@ -281,7 +359,7 @@ def check_template_structure(d: Path, r: AdapterReport) -> None:
         if pkg is not None and not tpl.is_dir():
             r.error(
                 "Task template directory missing",
-                f"Expected `src/{pkg.name}/task-template/` (or legacy `template/`) not found.",
+                f"Expected {format_inline_code(f'src/{pkg.name}/task-template/')} (or legacy `template/`) not found.",
                 file=_rel(d, "src", pkg.name, "task-template"),
             )
             return
@@ -301,7 +379,7 @@ def check_template_structure(d: Path, r: AdapterReport) -> None:
             file=_rel(d, "template"),
         )
 
-    r.ok(f"`{display_base}/` directory exists")
+    r.ok(f"{format_inline_code(f'{display_base}/')} directory exists")
 
     extension = _template_script_extension(tpl)
     for rel_path in (
@@ -312,26 +390,54 @@ def check_template_structure(d: Path, r: AdapterReport) -> None:
         f"solution/solve.{extension}",
     ):
         if (tpl / rel_path).exists():
-            r.ok(f"`{display_base}/{rel_path}` exists")
+            r.ok(f"{format_inline_code(f'{display_base}/{rel_path}')} exists")
         else:
             r.error(
                 "Template file missing",
-                f"Required template file `{display_base}/{rel_path}` not found.",
+                f"Required template file {format_inline_code(f'{display_base}/{rel_path}')} not found.",
                 file=_rel(d, *rel_parts, rel_path),
             )
 
 
-def check_parity_json(d: Path, r: AdapterReport) -> None:
+def _is_valid_nonneg_int_decimal(val: object) -> bool:
+    if isinstance(val, bool) or not isinstance(val, Decimal):
+        return False
+    if not val.is_finite():
+        return False
+    exp = val.as_tuple().exponent
+    if not isinstance(exp, int) or abs(exp) > MAX_ABS_EXPONENT or abs(val.adjusted()) > MAX_ABS_EXPONENT:
+        return False
+    return val >= 0 and val == val.to_integral_value()
+
+
+def check_parity_json(
+    d: Path,
+    r: AdapterReport,
+    *,
+    _cache: dict[str, object] | None = None,
+) -> None:
     path = d / "parity_experiment.json"
     if not path.exists():
         return
 
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
+        raw_text = path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         r.error(
             "JSON parse error",
-            f"`parity_experiment.json` is not valid JSON: {exc}",
+            f"`parity_experiment.json` is not valid JSON: {format_inline_code(str(exc), max_len=200)}",
+            file=_rel(d, "parity_experiment.json"),
+            line=1,
+        )
+        return
+
+    try:
+        exact_data = load_json_exact(raw_text)
+    except (json.JSONDecodeError, ValueError, ArithmeticError, RecursionError) as exc:
+        r.error(
+            "ADP-STATS: invalid JSON number",
+            f"Exact decimal JSON parse failed for `parity_experiment.json`: {format_inline_code(str(exc), max_len=200)}",
             file=_rel(d, "parity_experiment.json"),
             line=1,
         )
@@ -348,8 +454,14 @@ def check_parity_json(d: Path, r: AdapterReport) -> None:
 
     r.ok("`parity_experiment.json` is valid JSON array")
 
-    key_lines = _json_key_lines(path.read_text())
-    for idx, entry in enumerate(data):
+    key_lines = _json_key_lines(raw_text)
+    if _cache is not None:
+        _cache["parity_data"] = data
+        _cache["parity_exact_data"] = exact_data
+        _cache["parity_key_lines"] = key_lines
+
+    emitted_legacy_run_counts: set[tuple[int, int, str]] = set()
+    for idx, entry in enumerate(exact_data):
         if not isinstance(entry, dict):
             r.error(
                 "Parity JSON structure",
@@ -357,7 +469,43 @@ def check_parity_json(d: Path, r: AdapterReport) -> None:
                 file=_rel(d, "parity_experiment.json"),
             )
             continue
-        _check_parity_entry(d, r, idx, entry, key_lines)
+        _check_parity_entry(d, r, idx, entry, key_lines, emitted_legacy_run_counts)
+
+    audit = audit_parity_data(
+        d.name,
+        exact_data,
+        rel_file=_rel(d, "parity_experiment.json"),
+        key_lines=key_lines,
+    )
+    r.parity_audit = audit
+    for diag in audit.diagnostics:
+        if (
+            diag.code == "ADP-PARITY-RUN-COUNT"
+            and diag.runs_key is not None
+            and (diag.entry_index, diag.metric_index, diag.runs_key) in emitted_legacy_run_counts
+        ):
+            continue
+        if diag.level == "error":
+            r.error(
+                diag.check,
+                diag.message,
+                file=diag.file,
+                line=diag.line,
+                key=diag.identity_key,
+            )
+        elif diag.level == "warning":
+            r.warning(
+                diag.check,
+                diag.message,
+                file=diag.file,
+                line=diag.line,
+                key=diag.identity_key,
+            )
+    sc = audit.status_counts()
+    if audit.metrics and sc["FAIL"] == 0 and sc["INSUFFICIENT_DATA"] == 0:
+        r.ok(
+            f"ADP-STATS audit: {sc['PASS']} PASS, {sc['NOT_APPLICABLE']} NOT_APPLICABLE"
+        )
 
 
 def _check_parity_entry(
@@ -366,6 +514,7 @@ def _check_parity_entry(
     idx: int,
     entry: dict,
     key_lines: dict[tuple, int],
+    emitted_legacy_run_counts: set[tuple[int, int, str]] | None = None,
 ) -> None:
     fpath = _rel(d, "parity_experiment.json")
 
@@ -388,14 +537,22 @@ def _check_parity_entry(
                 line=key_lines.get((idx, link_key)),
             )
 
-    metrics = entry.get("metrics") or []
-    if not metrics:
+    raw_metrics = entry.get("metrics")
+    if raw_metrics is None or raw_metrics == []:
         r.error(
             "Parity metrics empty",
             f"Entry {idx}: `metrics` array is empty or null.",
             file=fpath,
         )
         return
+    if not isinstance(raw_metrics, list):
+        r.error(
+            "Parity JSON structure",
+            f"Entry {idx}: `metrics` must be an array, got {type(raw_metrics).__name__}.",
+            file=fpath,
+        )
+        return
+    metrics = raw_metrics
 
     for midx, m in enumerate(metrics):
         if not isinstance(m, dict):
@@ -432,10 +589,26 @@ def _check_parity_entry(
         )
 
     n_runs = entry.get("number_of_runs")
+    valid_n_runs: int | Decimal | None = None
+    if n_runs is not None:
+        if isinstance(n_runs, int) and not isinstance(n_runs, bool) and n_runs >= 0:
+            valid_n_runs = n_runs
+        elif _is_valid_nonneg_int_decimal(n_runs):
+            valid_n_runs = n_runs
+        else:
+            r.error(
+                "Parity JSON schema",
+                f"Entry {idx}: `number_of_runs` must be a non-negative integer within supported range, "
+                f"got {type(n_runs).__name__} {format_inline_code(str(n_runs), max_len=40)}.",
+                file=fpath,
+                line=key_lines.get((idx, "number_of_runs")),
+                key=f"bad_number_of_runs|{idx}|{hash_canonical_value(n_runs)[:24]}",
+            )
+
     for midx, m in enumerate(metrics):
         if not isinstance(m, dict):
             continue
-        context = f"Entry {idx}, metric {midx} (`{m.get('metric', 'unnamed')}`)"
+        context = f"Entry {idx}, metric {midx} ({format_inline_code(str(m.get('metric', 'unnamed')))})"
         for rk in ("original_runs", "tb_adapter_runs", "harbor_runs"):
             runs = m.get(rk)
             if isinstance(runs, list) and len(runs) < 2:
@@ -446,27 +619,35 @@ def _check_parity_entry(
                     file=fpath,
                     line=key_lines.get((idx, "metrics", midx, rk)),
                 )
-            if n_runs is not None and isinstance(runs, list) and len(runs) != n_runs:
+            if valid_n_runs is not None and isinstance(runs, list) and len(runs) != valid_n_runs:
                 r.warning(
                     "Run count mismatch",
-                    f"{context}: `number_of_runs` is {n_runs} "
+                    f"{context}: `number_of_runs` is {format_inline_code(str(valid_n_runs), max_len=40)} "
                     f"but `{rk}` has {len(runs)} entries.",
                     file=fpath,
                     line=key_lines.get((idx, "metrics", midx, rk)),
                 )
+                if emitted_legacy_run_counts is not None:
+                    emitted_legacy_run_counts.add((idx, midx, rk))
 
 
-def check_metadata_json(d: Path, r: AdapterReport) -> None:
+def check_metadata_json(
+    d: Path,
+    r: AdapterReport,
+    *,
+    _cache: dict[str, object] | None = None,
+) -> None:
     path = d / "adapter_metadata.json"
     if not path.exists():
         return
 
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError as exc:
+        raw_text = path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         r.error(
             "JSON parse error",
-            f"`adapter_metadata.json` is not valid JSON: {exc}",
+            f"`adapter_metadata.json` is not valid JSON: {format_inline_code(str(exc), max_len=200)}",
             file=_rel(d, "adapter_metadata.json"),
             line=1,
         )
@@ -483,7 +664,9 @@ def check_metadata_json(d: Path, r: AdapterReport) -> None:
 
     r.ok("`adapter_metadata.json` is valid JSON array")
     fpath = _rel(d, "adapter_metadata.json")
-    key_lines = _json_key_lines(path.read_text())
+    key_lines = _json_key_lines(raw_text)
+    if _cache is not None:
+        _cache["meta_data"] = data
 
     for idx, entry in enumerate(data):
         if not isinstance(entry, dict):
@@ -507,7 +690,13 @@ def check_metadata_json(d: Path, r: AdapterReport) -> None:
                 )
 
         builders = entry.get("adapter_builders", [])
-        if not builders:
+        if not isinstance(builders, list):
+            r.error(
+                "Metadata JSON schema",
+                f"Entry {idx}: `adapter_builders` must be an array, got {type(builders).__name__}.",
+                file=fpath,
+            )
+        elif not builders:
             r.error(
                 "Metadata: adapter_builders",
                 f"Entry {idx}: `adapter_builders` is empty.",
@@ -522,7 +711,7 @@ def check_metadata_json(d: Path, r: AdapterReport) -> None:
                 ):
                     r.warning(
                         "Metadata: builder contact",
-                        f"Builder `{builder}` missing email. "
+                        f"Builder {format_inline_code(builder)} missing email. "
                         "Expected format: `Name (email@example.com)`.",
                         file=fpath,
                         line=key_lines.get((idx, "adapter_builders", bidx)),
@@ -760,13 +949,17 @@ def check_task_toml_schema(d: Path, r: AdapterReport) -> None:
     except (OSError, UnicodeDecodeError) as exc:
         r.error(
             "Task template task.toml unreadable",
-            f"Could not read template `task.toml`: {exc}",
+            f"Could not read template `task.toml`: {format_inline_code(str(exc), max_len=200)}",
             file=fpath,
         )
         return
 
     # [task] table with name and authors
-    task_section_line = _find_line(path, r"^\s*\[task\]\s*$")
+    lines = text.splitlines()
+    task_section_line = next(
+        (i for i, ln in enumerate(lines, 1) if re.search(r"^\s*\[task\]\s*$", ln)),
+        None,
+    )
     if task_section_line is None:
         r.error(
             "Task section missing",
@@ -779,7 +972,6 @@ def check_task_toml_schema(d: Path, r: AdapterReport) -> None:
         return
 
     # Extract the body of [task] up to the next section header.
-    lines = text.splitlines()
     section_body_lines: list[str] = []
     in_task = False
     for line in lines:
@@ -862,22 +1054,37 @@ def check_no_canary(d: Path, r: AdapterReport) -> None:
 _URL_RE = re.compile(r"^https?://\S+$")
 
 
-def check_parity_pr_links(d: Path, r: AdapterReport) -> None:
+def check_parity_pr_links(
+    d: Path,
+    r: AdapterReport,
+    *,
+    _cache: dict[str, object] | None = None,
+) -> None:
     """Validate that PR link fields in parity_experiment.json are non-empty lists of valid URLs."""
     path = d / "parity_experiment.json"
     if not path.exists():
         return
 
-    try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return  # already caught by check_parity_json
+    if _cache is not None and "parity_exact_data" in _cache:
+        data = _cache["parity_exact_data"]
+        key_lines = _cache.get("parity_key_lines", {})
+    elif _cache is not None and "parity_data" in _cache:
+        data = _cache["parity_data"]
+        key_lines = _cache.get("parity_key_lines", {})
+    elif _cache is not None:
+        return  # already failed parsing in check_parity_json
+    else:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            data = load_json_exact(raw_text)
+        except (json.JSONDecodeError, ValueError, ArithmeticError, RecursionError):
+            return  # already caught by check_parity_json
+        key_lines = _json_key_lines(raw_text)
 
     if not isinstance(data, list):
         return
 
     fpath = _rel(d, "parity_experiment.json")
-    key_lines = _json_key_lines(path.read_text())
     all_ok = True
     for idx, entry in enumerate(data):
         if not isinstance(entry, dict):
@@ -918,45 +1125,72 @@ def check_parity_pr_links(d: Path, r: AdapterReport) -> None:
                 if not isinstance(url, str) or not _URL_RE.match(url):
                     r.error(
                         "Parity PR link invalid URL",
-                        f"Entry {idx}: `{link_key}` contains invalid URL: `{url}`.",
+                        f"Entry {idx}: `{link_key}` contains invalid URL: {format_inline_code(str(url))}.",
                         file=fpath,
                         line=key_lines.get((idx, link_key)),
+                        key=f"invalid_pr_url|{idx}|{link_key}|{hash_canonical_value(url)[:24]}",
                     )
                     all_ok = False
     if all_ok:
         r.ok("Parity PR links are non-empty with valid URLs")
 
 
-def check_cross_validation(d: Path, r: AdapterReport) -> None:
+def _is_hashable_scalar(val: object) -> bool:
+    return isinstance(val, (str, int, float, bool))
+
+
+def check_cross_validation(
+    d: Path,
+    r: AdapterReport,
+    *,
+    _cache: dict[str, object] | None = None,
+) -> None:
     """Cross-validate adapter_metadata.json against parity_experiment.json."""
     meta_path = d / "adapter_metadata.json"
     parity_path = d / "parity_experiment.json"
     if not meta_path.exists() or not parity_path.exists():
         return
 
-    try:
-        meta = json.loads(meta_path.read_text())
-        parity = json.loads(parity_path.read_text())
-    except json.JSONDecodeError:
-        return
+    if _cache is not None:
+        if "meta_data" not in _cache or "parity_data" not in _cache:
+            return
+        meta = _cache["meta_data"]
+        parity = _cache["parity_data"]
+    else:
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            parity = json.loads(parity_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return
 
     if not isinstance(meta, list) or not isinstance(parity, list):
         return
 
-    meta_names = {e.get("adapter_name") for e in meta if isinstance(e, dict)}
-    parity_names = {e.get("adapter_name") for e in parity if isinstance(e, dict)}
+    meta_names = {
+        e.get("adapter_name")
+        for e in meta
+        if isinstance(e, dict) and isinstance(e.get("adapter_name"), str)
+    }
+    parity_names = {
+        e.get("adapter_name")
+        for e in parity
+        if isinstance(e, dict) and isinstance(e.get("adapter_name"), str)
+    }
     if meta_names != parity_names:
         r.warning(
             "Cross-validation: adapter_name mismatch",
             f"`adapter_name` differs between files: "
-            f"metadata={meta_names}, parity={parity_names}.",
+            f"metadata={format_inline_code(repr(sorted(meta_names)))}, "
+            f"parity={format_inline_code(repr(sorted(parity_names)))}.",
             file=_rel(d, "adapter_metadata.json"),
         )
 
     parity_by_name: dict[str, list[dict]] = {}
     for pe in parity:
         if isinstance(pe, dict):
-            parity_by_name.setdefault(pe.get("adapter_name", ""), []).append(pe)
+            pname = pe.get("adapter_name")
+            if isinstance(pname, str):
+                parity_by_name.setdefault(pname, []).append(pe)
 
     for me in meta:
         if not isinstance(me, dict):
@@ -964,12 +1198,21 @@ def check_cross_validation(d: Path, r: AdapterReport) -> None:
         harbor = me.get("harbor_adapter", [])
         if not isinstance(harbor, list):
             continue
-        matching = parity_by_name.get(me.get("adapter_name", ""), [])
+        mname = me.get("adapter_name")
+        if not isinstance(mname, str):
+            continue
+        matching = parity_by_name.get(mname, [])
         if not matching:
             continue
-        pe_parity_sizes = {pe.get("parity_benchmark_size") for pe in matching} - {None}
-        pe_adapted_sizes = {pe.get("adapted_benchmark_size") for pe in matching} - {
-            None
+        pe_parity_sizes = {
+            pe.get("parity_benchmark_size")
+            for pe in matching
+            if _is_hashable_scalar(pe.get("parity_benchmark_size"))
+        }
+        pe_adapted_sizes = {
+            pe.get("adapted_benchmark_size")
+            for pe in matching
+            if _is_hashable_scalar(pe.get("adapted_benchmark_size"))
         }
         for ha in harbor:
             if not isinstance(ha, dict):
@@ -979,43 +1222,48 @@ def check_cross_validation(d: Path, r: AdapterReport) -> None:
             if (
                 meta_ps is not None
                 and pe_parity_sizes
-                and meta_ps not in pe_parity_sizes
+                and (not _is_hashable_scalar(meta_ps) or meta_ps not in pe_parity_sizes)
             ):
                 r.warning(
                     "Cross-validation: parity_benchmark_size mismatch",
-                    f"`parity_benchmark_size` in metadata ({meta_ps}) "
-                    f"not found in parity entries ({pe_parity_sizes}).",
+                    f"`parity_benchmark_size` in metadata ({format_inline_code(str(meta_ps))}) "
+                    f"not found in parity entries ({format_inline_code(repr(sorted(pe_parity_sizes, key=str)))}).",
                     file=_rel(d, "adapter_metadata.json"),
                 )
             if (
                 meta_as is not None
                 and pe_adapted_sizes
-                and meta_as not in pe_adapted_sizes
+                and (not _is_hashable_scalar(meta_as) or meta_as not in pe_adapted_sizes)
             ):
                 r.warning(
                     "Cross-validation: adapted_benchmark_size mismatch",
-                    f"`adapted_benchmark_size` in metadata ({meta_as}) "
-                    f"not found in parity entries ({pe_adapted_sizes}).",
+                    f"`adapted_benchmark_size` in metadata ({format_inline_code(str(meta_as))}) "
+                    f"not found in parity entries ({format_inline_code(repr(sorted(pe_adapted_sizes, key=str)))}).",
                     file=_rel(d, "adapter_metadata.json"),
                 )
 
 
 def validate_adapter(adapter_dir: Path) -> AdapterReport:
+    adapter_dir = adapter_dir.resolve()
     report = AdapterReport(adapter_name=adapter_dir.name)
+    cache: dict[str, object] = {}
     check_required_files(adapter_dir, report)
     check_template_structure(adapter_dir, report)
     check_task_toml_schema(adapter_dir, report)
-    check_parity_json(adapter_dir, report)
-    check_parity_pr_links(adapter_dir, report)
-    check_metadata_json(adapter_dir, report)
+    check_parity_json(adapter_dir, report, _cache=cache)
+    check_parity_pr_links(adapter_dir, report, _cache=cache)
+    check_metadata_json(adapter_dir, report, _cache=cache)
     check_readme(adapter_dir, report)
     check_template_content(adapter_dir, report)
     check_no_canary(adapter_dir, report)
-    check_cross_validation(adapter_dir, report)
+    check_cross_validation(adapter_dir, report, _cache=cache)
     return report
 
 
 def _finding_key(f: Finding) -> tuple[str, str, str | None]:
+    # Prefer stable identity keys (immune to array insertion/reordering) when provided.
+    if f.key is not None:
+        return ("__key__", f.key, f.file)
     # Line numbers shift with unrelated edits, so they are not part of the key.
     return (f.check, f.message, f.file)
 
@@ -1024,14 +1272,43 @@ def separate_preexisting(report: AdapterReport, baseline: AdapterReport) -> None
     """Move errors that ``baseline`` also has from ``report.findings`` to ``report.preexisting``."""
     known = Counter(_finding_key(f) for f in baseline.errors)
     kept: list[Finding] = []
+    preexisting_keys: set[str] = set()
     for f in report.findings:
         key = _finding_key(f)
         if f.level == "error" and known[key]:
             known[key] -= 1
             report.preexisting.append(f)
+            if f.key is not None:
+                preexisting_keys.add(f.key)
         else:
             kept.append(f)
     report.findings = kept
+    if report.parity_audit is not None and preexisting_keys:
+        remaining = Counter(
+            f.key for f in report.preexisting if f.key is not None
+        )
+        diag_replacements: dict[int, ParityDiagnostic] = {}
+        updated = []
+        for diag in report.parity_audit.diagnostics:
+            if diag.level == "error" and remaining[diag.identity_key]:
+                remaining[diag.identity_key] -= 1
+                new_diag = replace(diag, preexisting=True)
+                diag_replacements[id(diag)] = new_diag
+                updated.append(new_diag)
+            else:
+                updated.append(diag)
+        updated_metrics = [
+            replace(
+                m,
+                diagnostics=[diag_replacements.get(id(d), d) for d in m.diagnostics],
+            )
+            for m in report.parity_audit.metrics
+        ]
+        report.parity_audit = replace(
+            report.parity_audit,
+            metrics=updated_metrics,
+            diagnostics=updated,
+        )
 
 
 # --- Formatting ---
@@ -1051,12 +1328,18 @@ def format_markdown(reports: list[AdapterReport]) -> str:
         n_pre = len(report.preexisting)
 
         icon = "✅" if n_err == 0 else "❌"
-        parts.append(f"## {icon} Adapter Validation: `{report.adapter_name}`")
+        parts.append(f"## {icon} Adapter Validation: {format_inline_code(report.adapter_name)}")
         parts.append("")
         summary = f"✅ {n_pass} passed | ❌ {n_err} errors | ⚠️ {n_warn} warnings"
         if n_pre:
             summary += f" | {n_pre} pre-existing errors"
         parts.append(summary)
+        if report.parity_audit is not None:
+            sc = report.parity_audit.status_counts()
+            parts.append(
+                f"Parity stats (`ADP-STATS`): {sc['PASS']} PASS | {sc['FAIL']} FAIL | "
+                f"{sc['INSUFFICIENT_DATA']} INSUFFICIENT_DATA | {sc['NOT_APPLICABLE']} NOT_APPLICABLE"
+            )
         parts.append("")
 
         if n_err > 0:
@@ -1099,13 +1382,17 @@ def format_markdown(reports: list[AdapterReport]) -> str:
             parts.append("</details>")
             parts.append("")
 
-    return "\n".join(parts)
+    return re.sub(
+        r"[\ud800-\udfff]",
+        lambda m: f"\\u{ord(m.group(0)):04x}",
+        "\n".join(parts),
+    )
 
 
 def _format_location(f: Finding) -> str:
     if not f.file:
         return ""
-    loc = f" — `{f.file}`"
+    loc = f" — {format_inline_code(f.file)}"
     if f.line:
         loc += f":{f.line}"
     return loc
@@ -1120,6 +1407,7 @@ def format_json(reports: list[AdapterReport]) -> str:
                 "warnings": [asdict(f) for f in rpt.warnings],
                 "preexisting_errors": [asdict(f) for f in rpt.preexisting],
                 "passed": rpt.passed,
+                "parity_audit": rpt.parity_audit.to_dict() if rpt.parity_audit else None,
             }
             for rpt in reports
         ],
@@ -1133,10 +1421,10 @@ def format_json(reports: list[AdapterReport]) -> str:
 def _resolve_adapter_dir(raw: str) -> Path | None:
     p = Path(raw)
     if p.is_dir():
-        return p
+        return p.resolve()
     candidate = Path("src") / raw
     if candidate.is_dir():
-        return candidate
+        return candidate.resolve()
     return None
 
 
