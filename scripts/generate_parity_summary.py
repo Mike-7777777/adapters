@@ -7,6 +7,7 @@ the repo-root ``parity_summary.csv``.
 
 import csv
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -20,16 +21,6 @@ KNOWN_VALUE_KEYS = {
     "tb_adapter",
     "original_json",
     "original_llm",
-}
-
-KNOWN_RUNS_KEYS = {
-    "original_trials",
-    "harbor_trials",
-    "tb_adapter_trials",
-    "original_runs",
-    "harbor_runs",
-    "original_json_trials",
-    "original_llm_trials",
 }
 
 SKIP_METRIC_KEYS = {
@@ -79,11 +70,60 @@ def parse_std(value_str: str) -> str:
     return ""
 
 
+_NON_VALUE_TOKENS = frozenset(
+    {
+        "n/a",
+        "na",
+        "null",
+        "none",
+        "nan",
+        "-",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+    }
+)
+_STD_SPLIT_RE = re.compile(r"\s*(?:±|\+/-)\s*")
+
+
+def _has_scalar_value(value) -> bool:
+    """Return True when value is a valid summary score or run item (0 counts)."""
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return False
+        head = _STD_SPLIT_RE.split(stripped, maxsplit=1)[0].strip().lower()
+        return stripped.lower() not in _NON_VALUE_TOKENS and head not in _NON_VALUE_TOKENS
+    return False
+
+
+def _valid_runs(runs) -> list:
+    """Return valid scalar elements from a runs/trials list."""
+    if not isinstance(runs, list):
+        return []
+    return [item for item in runs if _has_scalar_value(item)]
+
+
+def _has_runs(runs) -> bool:
+    """Return True when a runs/trials field is a list containing at least one valid score."""
+    return bool(_valid_runs(runs))
+
+
 def format_runs(runs) -> str:
     """Format a list of run values as a comma-separated string."""
-    if not runs or not isinstance(runs, list):
+    valid = _valid_runs(runs)
+    if not valid:
         return ""
-    return ", ".join(str(r) for r in runs)
+    return ", ".join(str(r) for r in valid)
 
 
 _TERMINAL_BENCH_NOTES_RE = re.compile(
@@ -91,21 +131,53 @@ _TERMINAL_BENCH_NOTES_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COMPARISON_SEP_RE = re.compile(
+    r"\s+x\s+|\s*×\s*|\s+vs\.?\s+|\s+versus\s+",
+    re.IGNORECASE,
+)
+_HARBOR_ONLY_RE = re.compile(r"\bharbor[- ]?only\b", re.IGNORECASE)
+_NEGATED_HARBOR_ONLY_RE = re.compile(r"\bnot\s+harbor[- ]?only\b", re.IGNORECASE)
+_NEGATED_SIDE_RE = re.compile(
+    r"\bnot\s+(?:the\s+|a\s+)?"
+    r"(?:terminal[- ]?bench(?:\s+adapter)?|tb_adapter|tb|original_json|original_llm|original|harbor(?:\s+adapter)?)\b",
+    re.IGNORECASE,
+)
+_SIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("original_json", re.compile(r"\boriginal_json\b", re.IGNORECASE)),
+    ("original_llm", re.compile(r"\boriginal_llm\b", re.IGNORECASE)),
+    (
+        "tb_adapter",
+        re.compile(
+            r"\btb_adapter\b|\bterminal[- ]?bench\b|(?<!\d)(?<!\d )\btb\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("harbor", re.compile(r"\bharbor\b", re.IGNORECASE)),
+    ("original", re.compile(r"\boriginal\b", re.IGNORECASE)),
+)
+_LEADERBOARD_RE = re.compile(r"\bleaderboard\b", re.IGNORECASE)
 
-def _has_value(value) -> bool:
-    """Return True when a metric field carries an actual score or run list (0 counts)."""
-    if value is None or isinstance(value, bool):
-        return False
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, list):
-        return any(_has_value(item) for item in value)
-    return True
+
+def _strip_parentheticals(text: str) -> str:
+    """Remove parenthesized segments including nested parentheses."""
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
 
 
-def _populated_value_keys(metric_dict: dict) -> list[str]:
-    """Return canonical value keys that carry a summary value or non-empty run list."""
-    seen: list[str] = []
+def _populated_value_keys(metric_dict: dict) -> set[str]:
+    """Return canonical value keys that carry a valid summary score or run list."""
+    found: set[str] = set()
     for k in metric_dict:
         if k in SKIP_METRIC_KEYS:
             continue
@@ -117,74 +189,127 @@ def _populated_value_keys(metric_dict: dict) -> list[str]:
             base = k[: -len("_trials")]
         else:
             continue
-        if base not in KNOWN_VALUE_KEYS or base in seen:
+        if base not in KNOWN_VALUE_KEYS or base in found:
             continue
-        if _has_value(metric_dict.get(base)) or _has_value(
-            metric_dict.get(find_runs_key(metric_dict, base))
+        runs_key = find_runs_key(metric_dict, base)
+        if _has_scalar_value(metric_dict.get(base)) or (
+            runs_key is not None and _has_runs(metric_dict.get(runs_key))
         ):
-            seen.append(base)
-    return seen
+            found.add(base)
+    return found
 
 
-def detect_sides(metric_dict: dict) -> tuple[str, str, str, str]:
+def _pick_original_key(populated: set[str]) -> str:
+    """Prefer canonical 'original' when populated; otherwise pick deterministically."""
+    if "original" in populated:
+        return "original"
+    original_keys = [k for k in populated if k.startswith("original")]
+    return min(original_keys) if original_keys else ""
+
+
+def _classify_label_side(side_text: str) -> str | None:
+    """Map one side of a comparison label to a canonical side kind if unambiguous."""
+    cleaned = _NEGATED_SIDE_RE.sub(" ", side_text)
+    matches = [kind for kind, pat in _SIDE_PATTERNS if pat.search(cleaned)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and _LEADERBOARD_RE.search(cleaned):
+        return "original"
+    return None
+
+
+def _requested_pair(parity_between: str) -> tuple[str, str] | None:
+    """Return requested (source_key, target_key) when an explicit label is unambiguous."""
+    if not parity_between:
+        return None
+    cleaned = _strip_parentheticals(parity_between).strip()
+
+    parts = _COMPARISON_SEP_RE.split(cleaned)
+    if len(parts) == 2:
+        left = _classify_label_side(parts[0])
+        right = _classify_label_side(parts[1])
+        if left and right and left != right:
+            if "harbor" in (left, right):
+                other = right if left == "harbor" else left
+                return (other, "harbor")
+            if "tb_adapter" in (left, right):
+                other = right if left == "tb_adapter" else left
+                return (other, "tb_adapter")
+            return (left, right)
+        return None
+
+    unnegated = _NEGATED_HARBOR_ONLY_RE.sub(" ", parity_between)
+    if _HARBOR_ONLY_RE.search(unnegated):
+        return ("", "harbor")
+    return None
+
+
+def _resolve_requested_side(key: str, populated: set[str]) -> str:
+    """Resolve an explicitly requested side strictly without substituting another side."""
+    return key if key and key in populated else ""
+
+
+def detect_sides(
+    metric_dict: dict, parity_between: str = ""
+) -> tuple[str, str, str, str]:
     """Detect source and target keys from a metric entry.
 
     Returns (source_label, source_value_key, target_label, target_value_key).
-    The 'target' is preferentially 'harbor'; the 'source' is the other side.
+    Only populated sides are selected; canonical 'original' is preferred over
+    ablations ('original_json', 'original_llm'). When an explicit parity_between
+    unambiguously identifies the compared sides, only those sides are selected
+    (leaving a missing side blank rather than borrowing a third side).
     """
-    value_keys = _populated_value_keys(metric_dict)
-    if not value_keys:
-        value_keys = [
-            k
-            for k in metric_dict
-            if k not in SKIP_METRIC_KEYS
-            and k not in KNOWN_RUNS_KEYS
-            and k in KNOWN_VALUE_KEYS
-        ]
+    populated = _populated_value_keys(metric_dict)
 
-    if len(value_keys) >= 2:
-        if "harbor" in value_keys:
-            target = "harbor"
-            others = [k for k in value_keys if k != "harbor"]
-            source = "tb_adapter" if "tb_adapter" in others else others[0]
-        elif "tb_adapter" in value_keys:
-            target = "tb_adapter"
-            source = [k for k in value_keys if k != "tb_adapter"][0]
-        else:
-            source, target = sorted(value_keys)[:2]
-        return source, source, target, target
-    elif len(value_keys) == 1:
-        k = value_keys[0]
-        if k == "harbor":
-            return "", "", "harbor", "harbor"
-        return k, k, "", ""
-    else:
-        return "original", "original", "harbor", "harbor"
+    req = _requested_pair(parity_between)
+    if req is not None:
+        src = _resolve_requested_side(req[0], populated)
+        tgt = _resolve_requested_side(req[1], populated)
+        return src, src, tgt, tgt
+
+    has_harbor = "harbor" in populated
+    has_tb = "tb_adapter" in populated
+    orig_key = _pick_original_key(populated)
+
+    if has_harbor and has_tb:
+        return "tb_adapter", "tb_adapter", "harbor", "harbor"
+    if has_harbor and orig_key:
+        return orig_key, orig_key, "harbor", "harbor"
+    if has_tb and orig_key:
+        return orig_key, orig_key, "tb_adapter", "tb_adapter"
+    if has_harbor:
+        return "", "", "harbor", "harbor"
+    if has_tb:
+        return "tb_adapter", "tb_adapter", "", ""
+    if orig_key:
+        return orig_key, orig_key, "", ""
+    return "", "", "", ""
 
 
-def find_runs_key(metric_dict: dict, label: str) -> str:
-    """Find the runs/trials key for a given side label, preferring one with values."""
+def find_runs_key(metric_dict: dict, label: str) -> str | None:
+    """Find the runs/trials key for a given side label, preferring one with valid values."""
     if not label:
-        return ""
+        return None
     present = [label + suffix for suffix in ("_runs", "_trials") if (label + suffix) in metric_dict]
     for key in present:
-        if _has_value(metric_dict.get(key)):
+        if _has_runs(metric_dict.get(key)):
             return key
-    return present[0] if present else ""
+    return present[0] if present else None
 
 
 def _infer_parity_between(entry: dict, metric: dict | None = None) -> str:
     """Infer parity_between from populated metric sides and notes when field is missing."""
     if metric is None:
-        metrics = entry.get("metrics", [])
-        if not metrics:
-            return "harbor adapter x original"
+        metrics = entry.get("metrics")
+        if not isinstance(metrics, list) or not metrics or not isinstance(metrics[0], dict):
+            return ""
         metric = metrics[0]
 
-    populated = set(_populated_value_keys(metric))
+    populated = _populated_value_keys(metric)
     has_tb = "tb_adapter" in populated
     has_harbor = "harbor" in populated
-    has_original = any(k.startswith("original") for k in populated)
+    has_original = bool(_pick_original_key(populated))
 
     notes = entry.get("notes") if isinstance(entry.get("notes"), str) else ""
 
@@ -203,7 +328,7 @@ def _infer_parity_between(entry: dict, metric: dict | None = None) -> str:
     if has_original:
         return "original only"
 
-    return "harbor adapter x original"
+    return ""
 
 
 def process_adapter(adapter_dir: Path) -> list[dict]:
@@ -223,35 +348,53 @@ def process_adapter(adapter_dir: Path) -> list[dict]:
 
     rows = []
     for entry in data:
+        if not isinstance(entry, dict):
+            continue
         adapter_name = entry.get("adapter_name", adapter_dir.name)
         raw_parity_between = entry.get("parity_between")
         explicit_parity_between = (
             raw_parity_between.strip() if isinstance(raw_parity_between, str) else ""
         )
-        adapter_pr_list = entry.get("adapter_pr", [])
-        adapter_pr = adapter_pr_list[0] if adapter_pr_list else ""
+        adapter_pr_list = entry.get("adapter_pr")
+        adapter_pr = (
+            adapter_pr_list[0].strip()
+            if isinstance(adapter_pr_list, list)
+            and adapter_pr_list
+            and isinstance(adapter_pr_list[0], str)
+            else ""
+        )
         num_runs = entry.get("number_of_runs") or entry.get("number_of_trials", "")
         parity_task_num = entry.get("parity_benchmark_size", "")
         model = entry.get("model", "")
         agent = entry.get("agent", "")
-        for metric in entry.get("metrics", []):
+        raw_metrics = entry.get("metrics")
+        metrics = raw_metrics if isinstance(raw_metrics, list) else []
+        for metric in metrics:
+            if not isinstance(metric, dict):
+                continue
             metric_name = metric.get("metric", "")
             parity_between = explicit_parity_between or _infer_parity_between(
                 entry, metric
             )
 
-            source_label, source_vk, target_label, target_vk = detect_sides(metric)
+            source_label, source_vk, target_label, target_vk = detect_sides(
+                metric, parity_between=explicit_parity_between
+            )
 
-            source_raw = metric.get(source_vk, "")
-            target_raw = metric.get(target_vk, "")
-            source_value = str(source_raw) if source_raw is not None else ""
-            target_value = str(target_raw) if target_raw is not None else ""
+            source_raw = metric.get(source_vk) if source_vk else None
+            target_raw = metric.get(target_vk) if target_vk else None
+            source_value = str(source_raw) if _has_scalar_value(source_raw) else ""
+            target_value = str(target_raw) if _has_scalar_value(target_raw) else ""
 
             source_runs_key = find_runs_key(metric, source_label)
             target_runs_key = find_runs_key(metric, target_label)
 
-            source_runs = format_runs(metric.get(source_runs_key, []))
-            target_runs = format_runs(metric.get(target_runs_key, []))
+            source_runs = format_runs(
+                metric.get(source_runs_key) if source_runs_key is not None else []
+            )
+            target_runs = format_runs(
+                metric.get(target_runs_key) if target_runs_key is not None else []
+            )
 
             rows.append(
                 {
