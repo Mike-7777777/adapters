@@ -460,6 +460,7 @@ def check_parity_json(
         _cache["parity_exact_data"] = exact_data
         _cache["parity_key_lines"] = key_lines
 
+    err_before_parity = len(r.errors)
     emitted_legacy_run_counts: set[tuple[int, int, str]] = set()
     for idx, entry in enumerate(exact_data):
         if not isinstance(entry, dict):
@@ -502,9 +503,16 @@ def check_parity_json(
                 key=diag.identity_key,
             )
     sc = audit.status_counts()
-    if audit.metrics and sc["FAIL"] == 0 and sc["INSUFFICIENT_DATA"] == 0:
+    if (
+        audit.metrics
+        and sc["PASS"] > 0
+        and sc["FAIL"] == 0
+        and sc["NEEDS_REVIEW"] == 0
+        and sc["INSUFFICIENT_DATA"] == 0
+        and len(r.errors) == err_before_parity
+    ):
         r.ok(
-            f"ADP-STATS audit: {sc['PASS']} PASS, {sc['NOT_APPLICABLE']} NOT_APPLICABLE"
+            f"ADP-STATS / ADP-PARITY audit: {sc['PASS']} PASS, {sc['NOT_APPLICABLE']} NOT_APPLICABLE"
         )
 
 
@@ -1337,8 +1345,9 @@ def format_markdown(reports: list[AdapterReport]) -> str:
         if report.parity_audit is not None:
             sc = report.parity_audit.status_counts()
             parts.append(
-                f"Parity stats (`ADP-STATS`): {sc['PASS']} PASS | {sc['FAIL']} FAIL | "
-                f"{sc['INSUFFICIENT_DATA']} INSUFFICIENT_DATA | {sc['NOT_APPLICABLE']} NOT_APPLICABLE"
+                f"Parity audit (`ADP-STATS` / `ADP-PARITY`): {sc['PASS']} PASS | {sc['FAIL']} FAIL | "
+                f"{sc['NEEDS_REVIEW']} NEEDS_REVIEW | {sc['INSUFFICIENT_DATA']} INSUFFICIENT_DATA | "
+                f"{sc['NOT_APPLICABLE']} NOT_APPLICABLE"
             )
         parts.append("")
 

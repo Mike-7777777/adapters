@@ -12,12 +12,19 @@ Policy boundaries (automating ``docs/adapters.mdx`` with explicit implementation
   under ``ROUND_HALF_UP`` and ``ROUND_HALF_EVEN``. We intentionally do NOT claim
   that an unsound heuristic bound "proves" rounded input arrays could have
   produced a discrepant summary; any mean discrepancy beyond displayed rounding
-  is reported as ``INSUFFICIENT_DATA`` when within a necessary input-rounding
+  emits ``ADP-STATS-MEAN-NEEDS-UNROUNDED`` (``info``, resolving to
+  ``INSUFFICIENT_DATA`` unless a higher-priority ``FAIL``, ``NOT_APPLICABLE``,
+  or ``NEEDS_REVIEW`` condition applies) when within a necessary input-rounding
   envelope, or ``FAIL`` otherwise.
 - Range overlap is evaluated strictly (``max(A) >= min(B) and max(B) >= min(A)``)
   on the primary comparison pair using exact comparisons (and requires matching
-  percent-vs-plain units across the pair). Near-boundary misses (``<= 1e-12``)
-  still report ``ranges_overlap = False`` with a separate ``near_boundary`` flag.
+  percent-vs-plain units across the pair). Non-overlap does not satisfy the
+  matching criterion in ``docs/adapters.mdx``; this module surfaces it as a
+  non-blocking structural ``warning`` (``ADP-PARITY-RANGE-OVERLAP``) and assigns
+  ``NEEDS_REVIEW`` (when no deterministic ``ADP-STATS`` error also occurred) so
+  semantic review can enforce the required investigation and overlap criterion.
+  Near-boundary misses (``<= 1e-12``) still report ``ranges_overlap = False``
+  with a separate ``near_boundary`` flag.
 - Magnitudes and decimal exponents are bounded to ``±200`` (``MAX_ABS_EXPONENT``)
   to keep exact rational arithmetic bounded.
 """
@@ -48,7 +55,9 @@ SIDE_ORDER: tuple[str, ...] = (
     "original_llm",
 )
 
-MetricStatus = Literal["PASS", "FAIL", "INSUFFICIENT_DATA", "NOT_APPLICABLE"]
+MetricStatus = Literal[
+    "PASS", "FAIL", "NEEDS_REVIEW", "INSUFFICIENT_DATA", "NOT_APPLICABLE"
+]
 
 _NUM_PAT = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
 _NUM_EXACT_RE = re.compile(rf"^{_NUM_PAT}$")
@@ -138,7 +147,13 @@ class AdapterParityAudit:
     diagnostics: list[ParityDiagnostic]
 
     def status_counts(self) -> dict[str, int]:
-        counts = {"PASS": 0, "FAIL": 0, "INSUFFICIENT_DATA": 0, "NOT_APPLICABLE": 0}
+        counts = {
+            "PASS": 0,
+            "FAIL": 0,
+            "NEEDS_REVIEW": 0,
+            "INSUFFICIENT_DATA": 0,
+            "NOT_APPLICABLE": 0,
+        }
         for m in self.metrics:
             counts[m.status] += 1
         return counts
@@ -1144,75 +1159,6 @@ def audit_parity_data(
             ranges_overlap: bool | None = None
             overlap_gap: Decimal | None = None
             near_boundary = False
-
-            if pair is not None:
-                sa, sb = side_stats[pair[0]], side_stats[pair[1]]
-                if sa.has_invalid_runs or sb.has_invalid_runs:
-                    unchecked.append("ranges_overlap:invalid_runs")
-                elif sa.run_count >= 2 and sb.run_count >= 2:
-                    sa_summary_unit = sa.parsed.unit if sa.parsed is not None else None
-                    sb_summary_unit = sb.parsed.unit if sb.parsed is not None else None
-                    summary_unit_mismatch = (
-                        sa.parsed is not None
-                        and sb.parsed is not None
-                        and sa_summary_unit != sb_summary_unit
-                    )
-                    runs_unit_mismatch = sa.runs_unit != sb.runs_unit
-                    if summary_unit_mismatch or runs_unit_mismatch:
-                        unchecked.append("ranges_overlap:unit_mismatch")
-                        add_diag(
-                            "error",
-                            "ADP-STATS-UNIT-MISMATCH",
-                            "ADP-STATS: mismatched units across compared sides",
-                            (
-                                f"{ctx}: `{pair[0]}` (summary={sa_summary_unit or 'plain'}, "
-                                f"runs={sa.runs_unit or 'plain'}) and `{pair[1]}` "
-                                f"(summary={sb_summary_unit or 'plain'}, "
-                                f"runs={sb.runs_unit or 'plain'}) use mismatched units."
-                            ),
-                            dep={
-                                "pair": list(pair),
-                                "units": [sa_summary_unit, sa.runs_unit, sb_summary_unit, sb.runs_unit],
-                            },
-                            line=lines.get((eidx, "metrics", midx)),
-                        )
-                    else:
-                        checked.append("ranges_overlap")
-                        assert sa.maximum is not None and sa.minimum is not None
-                        assert sb.maximum is not None and sb.minimum is not None
-                        strict_overlap = sa.maximum >= sb.minimum and sb.maximum >= sa.minimum
-                        ranges_overlap = strict_overlap
-                        if not strict_overlap:
-                            if sb.minimum > sa.maximum:
-                                overlap_gap = _exact_decimal_diff(sb.minimum, sa.maximum)
-                                gap_frac = Fraction(sb.minimum) - Fraction(sa.maximum)
-                            else:
-                                overlap_gap = _exact_decimal_diff(sa.minimum, sb.maximum)
-                                gap_frac = Fraction(sa.minimum) - Fraction(sb.maximum)
-                            near_boundary = gap_frac <= NEAR_BOUNDARY_EPSILON_FRAC
-                            add_diag(
-                                "error",
-                                "ADP-PARITY-RANGE-OVERLAP",
-                                "ADP-PARITY: run-score ranges do not overlap",
-                                (
-                                    f"{ctx}: `{pair[0]}` [{sa.minimum}, {sa.maximum}] and "
-                                    f"`{pair[1]}` [{sb.minimum}, {sb.maximum}] do not overlap "
-                                    f"(gap={overlap_gap:.3e}"
-                                    f"{', near boundary' if near_boundary else ''})."
-                                ),
-                                dep={
-                                    "pair": list(pair),
-                                    "a_runs": side_runs_raw.get(pair[0]),
-                                    "b_runs": side_runs_raw.get(pair[1]),
-                                },
-                                line=lines.get((eidx, "metrics", midx)),
-                            )
-                else:
-                    unchecked.append("ranges_overlap:fewer_than_two_runs")
-            else:
-                unchecked.append("ranges_overlap:no_comparable_pair")
-
-            has_error = any(d.level == "error" for d in diags)
             has_unverified_mean = any(d.code == "ADP-STATS-MEAN-NEEDS-UNROUNDED" for d in diags)
             pair_verified = False
             if pair is not None:
@@ -1223,18 +1169,143 @@ def audit_parity_data(
                     f"{pair[1]}.mean" in checked or f"{pair[1]}.scale" in checked
                 ) and f"{pair[1]}.sem" in checked
                 pair_verified = sa_ok and sb_ok
+
+            overlap_caveats: list[str] = []
+            if has_unverified_mean:
+                overlap_caveats.append("reported mean requires unrounded runs")
+            if not pair_verified:
+                overlap_caveats.append(
+                    "compared sides are missing reported mean ± sample SEM summaries"
+                )
+
+            if pair is not None:
+                sa, sb = side_stats[pair[0]], side_stats[pair[1]]
+                sa_summary_unit = sa.parsed.unit if sa.parsed is not None else None
+                sb_summary_unit = sb.parsed.unit if sb.parsed is not None else None
+                summary_unit_mismatch = (
+                    sa.parsed is not None
+                    and sb.parsed is not None
+                    and sa_summary_unit != sb_summary_unit
+                )
+                sa_has_valid_runs = not sa.has_invalid_runs and sa.run_count >= 1
+                sb_has_valid_runs = not sb.has_invalid_runs and sb.run_count >= 1
+                runs_unit_mismatch = (
+                    sa_has_valid_runs
+                    and sb_has_valid_runs
+                    and sa.runs_unit != sb.runs_unit
+                )
+                if summary_unit_mismatch or runs_unit_mismatch:
+                    if sa.has_invalid_runs or sb.has_invalid_runs:
+                        unchecked.append("ranges_overlap:invalid_runs")
+                    elif sa.run_count >= 2 and sb.run_count >= 2:
+                        unchecked.append("ranges_overlap:unit_mismatch")
+                    else:
+                        unchecked.append("ranges_overlap:fewer_than_two_runs")
+                    sa_sum_disp = (
+                        (sa_summary_unit or "plain") if sa.parsed is not None else "n/a"
+                    )
+                    sb_sum_disp = (
+                        (sb_summary_unit or "plain") if sb.parsed is not None else "n/a"
+                    )
+                    sa_run_disp = (
+                        (sa.runs_unit or "plain") if sa_has_valid_runs else "n/a"
+                    )
+                    sb_run_disp = (
+                        (sb.runs_unit or "plain") if sb_has_valid_runs else "n/a"
+                    )
+                    add_diag(
+                        "error",
+                        "ADP-STATS-UNIT-MISMATCH",
+                        "ADP-STATS: mismatched units across compared sides",
+                        (
+                            f"{ctx}: `{pair[0]}` (summary={sa_sum_disp}, "
+                            f"runs={sa_run_disp}) and `{pair[1]}` "
+                            f"(summary={sb_sum_disp}, "
+                            f"runs={sb_run_disp}) use mismatched units."
+                        ),
+                        dep={
+                            "pair": list(pair),
+                            "units": [
+                                sa_summary_unit if sa.parsed is not None else "absent",
+                                sa.runs_unit if sa_has_valid_runs else "absent",
+                                sb_summary_unit if sb.parsed is not None else "absent",
+                                sb.runs_unit if sb_has_valid_runs else "absent",
+                            ],
+                        },
+                        line=lines.get((eidx, "metrics", midx)),
+                    )
+                elif sa.has_invalid_runs or sb.has_invalid_runs:
+                    unchecked.append("ranges_overlap:invalid_runs")
+                elif sa.run_count >= 2 and sb.run_count >= 2:
+                    checked.append("ranges_overlap")
+                    assert sa.maximum is not None and sa.minimum is not None
+                    assert sb.maximum is not None and sb.minimum is not None
+                    strict_overlap = sa.maximum >= sb.minimum and sb.maximum >= sa.minimum
+                    ranges_overlap = strict_overlap
+                    if not strict_overlap:
+                        if sb.minimum > sa.maximum:
+                            overlap_gap = _exact_decimal_diff(sb.minimum, sa.maximum)
+                            gap_frac = Fraction(sb.minimum) - Fraction(sa.maximum)
+                        else:
+                            overlap_gap = _exact_decimal_diff(sa.minimum, sb.maximum)
+                            gap_frac = Fraction(sa.minimum) - Fraction(sb.maximum)
+                        near_boundary = gap_frac <= NEAR_BOUNDARY_EPSILON_FRAC
+                        caveat_suffix = (
+                            f" ({'; '.join(overlap_caveats)})" if overlap_caveats else ""
+                        )
+                        add_diag(
+                            "warning",
+                            "ADP-PARITY-RANGE-OVERLAP",
+                            "ADP-PARITY: run-score ranges do not overlap",
+                            (
+                                f"{ctx}: `{pair[0]}` [{sa.minimum}, {sa.maximum}] and "
+                                f"`{pair[1]}` [{sb.minimum}, {sb.maximum}] do not overlap "
+                                f"(gap={overlap_gap:.3e}"
+                                f"{', near boundary' if near_boundary else ''}); "
+                                f"does not satisfy ADP-PARITY matching criterion — requires "
+                                f"investigation and semantic review per docs/adapters.mdx"
+                                f"{caveat_suffix}."
+                            ),
+                            dep={
+                                "pair": list(pair),
+                                "a_runs": side_runs_raw.get(pair[0]),
+                                "b_runs": side_runs_raw.get(pair[1]),
+                            },
+                            line=lines.get((eidx, "metrics", midx)),
+                        )
+                else:
+                    unchecked.append("ranges_overlap:fewer_than_two_runs")
+            else:
+                unchecked.append("ranges_overlap:no_comparable_pair")
+
+            has_error = any(d.level == "error" for d in diags)
             if has_error:
                 status: MetricStatus = "FAIL"
                 status_reason = "one or more deterministic parity checks failed"
             elif present_sides == ["harbor"] and entry_is_oracle:
                 status = "NOT_APPLICABLE"
                 status_reason = "harbor-only oracle verification entry"
+            elif ranges_overlap is False:
+                status = "NEEDS_REVIEW"
+                if overlap_caveats:
+                    status_reason = (
+                        "run-score ranges do not overlap (non-blocking structural warning; "
+                        "semantic review required per docs/adapters.mdx); "
+                        + "; ".join(overlap_caveats)
+                    )
+                else:
+                    status_reason = (
+                        "exact arithmetic checks passed, but run-score ranges do not overlap "
+                        "(non-blocking structural warning; semantic review required per docs/adapters.mdx)"
+                    )
             elif ranges_overlap is not True or has_unverified_mean or not pair_verified:
                 status = "INSUFFICIENT_DATA"
                 if has_unverified_mean:
                     status_reason = "reported mean differs from rounded run array; unrounded runs needed"
                 elif not pair_verified and ranges_overlap is True:
                     status_reason = "compared sides are missing reported mean ± sample SEM summaries"
+                elif pair is None:
+                    status_reason = "no comparable primary pair (requires harbor with original/tb_adapter, or original with tb_adapter)"
                 else:
                     status_reason = "primary comparison pair lacks >=2 valid runs on each side"
             else:

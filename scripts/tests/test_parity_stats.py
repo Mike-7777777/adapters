@@ -75,7 +75,10 @@ class ParityStatsTests(unittest.TestCase):
         )
         (pkg / "adapter.py").write_text("class DemoAdapter:\n    pass\n", encoding="utf-8")
         (pkg / "main.py").write_text("def main():\n    pass\n", encoding="utf-8")
-        (tpl / "task.toml").write_text('[task]\nname = "t"\n', encoding="utf-8")
+        (tpl / "task.toml").write_text(
+            '[task]\nname = "t"\nauthors = [{ name = "Bench Author" }]\n',
+            encoding="utf-8",
+        )
         (tpl / "instruction.md").write_text("Do it.\n", encoding="utf-8")
         (tpl / "environment" / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
         (tpl / "tests" / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -245,6 +248,26 @@ class ParityStatsTests(unittest.TestCase):
                     "harbor_runs": [10, 10],
                 },
             ),
+            (
+                "single_run_cross_side_unit_mismatch",
+                {
+                    "benchmark_name": "ex",
+                    "metric": "acc",
+                    "original": "1% ± 0",
+                    "original_runs": ["1%"],
+                    "harbor": "3 ± 0",
+                    "harbor_runs": [3, 3],
+                },
+            ),
+            (
+                "summary_only_cross_side_unit_mismatch",
+                {
+                    "benchmark_name": "ex",
+                    "metric": "acc",
+                    "original": "50%",
+                    "harbor": "50",
+                },
+            ),
         ):
             with self.subTest(case=label):
                 cross_unit = self._audit_metric(m_cross, number_of_runs=2)
@@ -281,12 +304,139 @@ class ParityStatsTests(unittest.TestCase):
         m = audit.metrics[0]
         self.assertFalse(m.ranges_overlap)
         self.assertTrue(m.near_boundary)
-        self.assertEqual(m.status, "FAIL")
+        self.assertEqual(m.status, "NEEDS_REVIEW")
+        self.assertEqual([d for d in audit.diagnostics if d.level == "error"], [])
+        self.assertEqual(
+            [d.code for d in audit.diagnostics if d.level == "warning"],
+            ["ADP-PARITY-RANGE-OVERLAP"],
+        )
+        self.assertIn("missing reported mean ± sample SEM summaries", m.status_reason)
 
         raw_hi_prec = '[{"adapter_name":"ex","agent":"a","model":"m","date":"2026-12-01","number_of_runs":2,"metrics":[{"benchmark_name":"ex","metric":"m","original_runs":[0,0],"harbor_runs":[1.00000000000000000000000000001e-12,1.00000000000000000000000000001e-12]}]}]'
         audit_hi = ps.audit_parity_data("ex", ps.load_json_exact(raw_hi_prec))
         self.assertFalse(audit_hi.metrics[0].ranges_overlap)
         self.assertFalse(audit_hi.metrics[0].near_boundary)
+        self.assertEqual(audit_hi.metrics[0].status, "NEEDS_REVIEW")
+        self.assertEqual(
+            [d.code for d in audit_hi.diagnostics if d.level == "warning"],
+            ["ADP-PARITY-RANGE-OVERLAP"],
+        )
+
+        # Valid arithmetic with non-overlapping ranges reports NEEDS_REVIEW warning (non-blocking),
+        # never INSUFFICIENT_DATA or FAIL.
+        audit_clean_gap = self._audit_metric(
+            {
+                "benchmark_name": "ex",
+                "metric": "score",
+                "original": "58.29 ± 0.32",
+                "original_runs": [57.7308, 58.29, 58.8518],
+                "harbor": "61.97 ± 0.23",
+                "harbor_runs": [61.5692, 61.97, 62.3622],
+            },
+            number_of_runs=3,
+        )
+        mc = audit_clean_gap.metrics[0]
+        self.assertFalse(mc.ranges_overlap)
+        self.assertEqual(mc.status, "NEEDS_REVIEW")
+        self.assertIn("exact arithmetic checks passed", mc.status_reason)
+        self.assertEqual([d for d in audit_clean_gap.diagnostics if d.level == "error"], [])
+        self.assertEqual(
+            [d.code for d in audit_clean_gap.diagnostics if d.level == "warning"],
+            ["ADP-PARITY-RANGE-OVERLAP"],
+        )
+
+        # Deterministic arithmetic error combined with non-overlapping ranges still FAILs.
+        audit_err_gap = self._audit_metric(
+            {
+                "benchmark_name": "ex",
+                "metric": "score",
+                "original": "58.29 ± 9.99",
+                "original_runs": [57.7308, 58.29, 58.8518],
+                "harbor": "61.97 ± 0.23",
+                "harbor_runs": [61.5692, 61.97, 62.3622],
+            },
+            number_of_runs=3,
+        )
+        self.assertEqual(audit_err_gap.metrics[0].status, "FAIL")
+        self.assertIs(audit_err_gap.metrics[0].ranges_overlap, False)
+        self.assertEqual(
+            [d.code for d in audit_err_gap.diagnostics if d.level == "error"],
+            ["ADP-STATS-SEM"],
+        )
+        self.assertEqual(
+            [d.code for d in audit_err_gap.diagnostics if d.level == "warning"],
+            ["ADP-PARITY-RANGE-OVERLAP"],
+        )
+
+        # Non-overlapping ranges combined with unrounded-mean info and/or missing summaries
+        # stays NEEDS_REVIEW and surfaces the caveats in BOTH status_reason and the warning message.
+        gap_unrounded = self._audit_metric(
+            {
+                "benchmark_name": "ex",
+                "metric": "score",
+                "original": "1.1 ± 0",
+                "original_runs": [1, 1],
+                "harbor": "3 ± 0",
+                "harbor_runs": [3, 3],
+            },
+            number_of_runs=2,
+        )
+        mu = gap_unrounded.metrics[0]
+        self.assertEqual(mu.status, "NEEDS_REVIEW")
+        self.assertIn("reported mean requires unrounded runs", mu.status_reason)
+        self.assertNotIn("missing reported mean ± sample SEM summaries", mu.status_reason)
+        self.assertEqual(
+            [d.code for d in gap_unrounded.diagnostics if d.level == "info"],
+            ["ADP-STATS-MEAN-NEEDS-UNROUNDED"],
+        )
+        u_warns = [d for d in gap_unrounded.diagnostics if d.level == "warning"]
+        self.assertEqual([d.code for d in u_warns], ["ADP-PARITY-RANGE-OVERLAP"])
+        self.assertIn("reported mean requires unrounded runs", u_warns[0].message)
+
+        gap_unrounded_missing_sem = self._audit_metric(
+            {
+                "benchmark_name": "ex",
+                "metric": "score",
+                "original": "1.1 ± 0",
+                "original_runs": [1, 1],
+                "harbor": "3",
+                "harbor_runs": [3, 3],
+            },
+            number_of_runs=2,
+        )
+        mum = gap_unrounded_missing_sem.metrics[0]
+        self.assertEqual(mum.status, "NEEDS_REVIEW")
+        self.assertIn("reported mean requires unrounded runs", mum.status_reason)
+        self.assertIn("missing reported mean ± sample SEM summaries", mum.status_reason)
+        um_warns = [d for d in gap_unrounded_missing_sem.diagnostics if d.level == "warning"]
+        self.assertEqual([d.code for d in um_warns], ["ADP-PARITY-RANGE-OVERLAP"])
+        self.assertIn("reported mean requires unrounded runs", um_warns[0].message)
+        self.assertIn("missing reported mean ± sample SEM summaries", um_warns[0].message)
+
+        # Hygiene warnings (UNIT, TRAILING-PROSE, RUN-COUNT, DUPLICATE-RUNS) do not alter NEEDS_REVIEW priority.
+        gap_plus_hygiene = self._audit_metric(
+            {
+                "benchmark_name": "ex",
+                "metric": "score",
+                "original": "55.0% ± 0.5% (3 runs)",
+                "original_runs": [54.5, 55.5],
+                "original_trials": [54.5, 55.5],
+                "harbor": "58.0% ± 0.5%",
+                "harbor_runs": [57.5, 58.5],
+            },
+            number_of_runs=3,
+        )
+        self.assertEqual(gap_plus_hygiene.metrics[0].status, "NEEDS_REVIEW")
+        warn_codes = {d.code for d in gap_plus_hygiene.diagnostics if d.level == "warning"}
+        self.assertTrue(
+            {
+                "ADP-PARITY-RANGE-OVERLAP",
+                "ADP-STATS-UNIT",
+                "ADP-STATS-TRAILING-PROSE",
+                "ADP-PARITY-RUN-COUNT",
+                "ADP-STATS-DUPLICATE-RUNS",
+            }.issubset(warn_codes)
+        )
 
     def test_comparison_pair_fixes_primary_baseline_and_never_pairs_original_variants(self):
         # Two original variants without harbor cannot pass.
@@ -484,7 +634,7 @@ class ParityStatsTests(unittest.TestCase):
             validator.separate_preexisting(rh2, rb2)
             self.assertEqual([e for e in rh2.errors if e.check.startswith("ADP-STATS")], [])
 
-            # 3) Unrelated summary edit keeps RUN-VALUE preexisting; unrelated 3rd side keeps OVERLAP preexisting.
+            # 3) Unrelated summary edit keeps RUN-VALUE preexisting; unrelated 3rd side keeps OVERLAP warning identity_key stable.
             rv_base = [{
                 "adapter_name": "demo", "agent": "a", "model": "m", "date": "2026-12-01",
                 "number_of_runs": 2,
@@ -503,6 +653,19 @@ class ParityStatsTests(unittest.TestCase):
             rh3 = validator.validate_adapter(head_dir)
             validator.separate_preexisting(rh3, rb3)
             self.assertEqual([e for e in rh3.errors if e.check.startswith(("ADP-STATS", "ADP-PARITY"))], [])
+            base_ov = [w for w in rb3.warnings if w.check == "ADP-PARITY: run-score ranges do not overlap"]
+            head_ov = [w for w in rh3.warnings if w.check == "ADP-PARITY: run-score ranges do not overlap"]
+            self.assertEqual(len(base_ov), 1)
+            self.assertEqual(len(head_ov), 1)
+            self.assertIsNotNone(base_ov[0].key)
+            self.assertEqual(base_ov[0].key, head_ov[0].key)
+            rv_changed = json.loads(json.dumps(rv_head))
+            rv_changed[0]["metrics"][1]["harbor_runs"] = [51.4, 52.6]
+            (head_dir / "parity_experiment.json").write_text(json.dumps(rv_changed))
+            rh3_changed = validator.validate_adapter(head_dir)
+            changed_ov = [w for w in rh3_changed.warnings if w.check == "ADP-PARITY: run-score ranges do not overlap"]
+            self.assertEqual(len(changed_ov), 1)
+            self.assertNotEqual(base_ov[0].key, changed_ov[0].key)
 
             # 4) Value / type / exponent / deep-leaf mutations DO trigger new errors.
             deep_a: object = 1
@@ -586,7 +749,10 @@ class ParityStatsTests(unittest.TestCase):
                     )
                     self.assertEqual(proc_fail.returncode, 1)
                     self.assertIn("ADP-STATS: 100x unit-scale mismatch", proc_fail.stdout)
-                    self.assertIn("Parity stats (`ADP-STATS`): 0 PASS | 1 FAIL", proc_fail.stdout)
+                    self.assertIn(
+                        "Parity audit (`ADP-STATS` / `ADP-PARITY`): 0 PASS | 1 FAIL | 0 NEEDS_REVIEW",
+                        proc_fail.stdout,
+                    )
 
                     proc_base = subprocess.run(
                         [*base_cmd, "--baseline", str(repo_root), str(adir)],
@@ -598,6 +764,162 @@ class ParityStatsTests(unittest.TestCase):
                     )
                     self.assertEqual(proc_base.returncode, 0, proc_base.stderr + proc_base.stdout)
                     self.assertIn("pre-existing errors", proc_base.stdout)
+
+            # Non-overlapping ranges with valid arithmetic emit a non-blocking warning (exit 0, NEEDS_REVIEW).
+            gap_parity = [{
+                "adapter_name": "fixture-gap",
+                "agent": "a@1",
+                "model": "m",
+                "date": "2026-12-01",
+                "number_of_runs": 2,
+                "adapter_pr": ["https://github.com/harbor-framework/adapters/pull/1"],
+                "dataset_pr": ["https://github.com/laude-institute/harbor-datasets/pull/1"],
+                "parity_pr": ["https://huggingface.co/datasets/harborframework/parity-experiments/discussions/1"],
+                "metrics": [{
+                    "benchmark_name": "Demo",
+                    "metric": "score",
+                    "original": "55.0 ± 0.5",
+                    "harbor": "58.0 ± 0.5",
+                    "original_runs": [54.5, 55.5],
+                    "harbor_runs": [57.5, 58.5],
+                }],
+            }]
+            gap_dir = self._write_minimal_adapter(repo_root, "fixture-gap", gap_parity)
+            gap_json = repo_root / "gap.json"
+            proc_gap = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "validate_adapter.py"),
+                    "--json-output",
+                    str(gap_json),
+                    str(gap_dir),
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_gap.returncode, 0, proc_gap.stderr + proc_gap.stdout)
+            self.assertIn("ADP-PARITY: run-score ranges do not overlap", proc_gap.stdout)
+            self.assertIn(
+                "Parity audit (`ADP-STATS` / `ADP-PARITY`): 0 PASS | 0 FAIL | 1 NEEDS_REVIEW | 0 INSUFFICIENT_DATA | 0 NOT_APPLICABLE",
+                proc_gap.stdout,
+            )
+            gap_payload = json.loads(gap_json.read_text(encoding="utf-8"))[0]
+            self.assertEqual(gap_payload["errors"], [])
+            self.assertEqual(gap_payload["parity_audit"]["status_counts"]["NEEDS_REVIEW"], 1)
+            self.assertFalse(any("ADP-STATS / ADP-PARITY audit:" in p for p in gap_payload["passed"]))
+
+            # Same metric with BOTH SEM error and overlap warning across baseline transitions.
+            def _make_combo(orig_score: str) -> list[dict]:
+                return [{
+                    "adapter_name": "fixture-combo",
+                    "agent": "a@1",
+                    "model": "m",
+                    "date": "2026-12-01",
+                    "number_of_runs": 2,
+                    "adapter_pr": ["https://github.com/harbor-framework/adapters/pull/1"],
+                    "dataset_pr": ["https://github.com/laude-institute/harbor-datasets/pull/1"],
+                    "parity_pr": ["https://huggingface.co/datasets/harborframework/parity-experiments/discussions/1"],
+                    "metrics": [{
+                        "benchmark_name": "Demo",
+                        "metric": "score",
+                        "original": orig_score,
+                        "harbor": "58.0 ± 0.5",
+                        "original_runs": [54.5, 55.5],
+                        "harbor_runs": [57.5, 58.5],
+                    }],
+                }]
+
+            combo_base_root = Path(td) / "combo_base"
+            combo_head_root = Path(td) / "combo_head"
+            self._write_minimal_adapter(combo_base_root, "fixture-combo", _make_combo("55.0 ± 9.9"))
+            combo_dir = self._write_minimal_adapter(combo_head_root, "fixture-combo", _make_combo("55.0 ± 9.9"))
+
+            # (a) No baseline -> FAIL, 1 error, 1 overlap warning, exit 1
+            p_no_base = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "validate_adapter.py"), "--json-output", str(repo_root / "c1.json"), str(combo_dir)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_no_base.returncode, 1)
+            c1 = json.loads((repo_root / "c1.json").read_text(encoding="utf-8"))[0]
+            self.assertEqual(len(c1["errors"]), 1)
+            self.assertEqual(c1["parity_audit"]["metrics"][0]["status"], "FAIL")
+
+            # (b) Same SEM error in baseline -> FAIL status retained, 0 new errors, preexisting=True only on error, overlap warning kept, exit 0
+            p_same_base = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "validate_adapter.py"), "--baseline", str(combo_base_root), "--json-output", str(repo_root / "c2.json"), str(combo_dir)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_same_base.returncode, 0, p_same_base.stderr + p_same_base.stdout)
+            c2 = json.loads((repo_root / "c2.json").read_text(encoding="utf-8"))[0]
+            self.assertEqual(c2["errors"], [])
+            self.assertEqual(len(c2["preexisting_errors"]), 1)
+            self.assertEqual(c2["parity_audit"]["metrics"][0]["status"], "FAIL")
+            c2_diags = {d["code"]: d for d in c2["parity_audit"]["diagnostics"]}
+            self.assertTrue(c2_diags["ADP-STATS-SEM"]["preexisting"])
+            self.assertFalse(c2_diags["ADP-PARITY-RANGE-OVERLAP"]["preexisting"])
+            self.assertTrue(any(w["check"] == "ADP-PARITY: run-score ranges do not overlap" for w in c2["warnings"]))
+
+            # (c) Mutated to a different wrong SEM -> FAIL, 1 new error, exit 1
+            (combo_dir / "parity_experiment.json").write_text(json.dumps(_make_combo("55.0 ± 8.8")), encoding="utf-8")
+            p_mut_base = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "validate_adapter.py"), "--baseline", str(combo_base_root), "--json-output", str(repo_root / "c3.json"), str(combo_dir)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_mut_base.returncode, 1)
+            c3 = json.loads((repo_root / "c3.json").read_text(encoding="utf-8"))[0]
+            self.assertEqual(len(c3["errors"]), 1)
+            self.assertEqual(c3["parity_audit"]["metrics"][0]["status"], "FAIL")
+
+            # (d) Fixed SEM, still non-overlapping -> NEEDS_REVIEW, 0 errors, overlap warning kept, exit 0
+            (combo_dir / "parity_experiment.json").write_text(json.dumps(_make_combo("55.0 ± 0.5")), encoding="utf-8")
+            p_fixed = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "validate_adapter.py"), "--baseline", str(combo_base_root), "--json-output", str(repo_root / "c4.json"), str(combo_dir)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fixed.returncode, 0, p_fixed.stderr + p_fixed.stdout)
+            c4 = json.loads((repo_root / "c4.json").read_text(encoding="utf-8"))[0]
+            self.assertEqual(c4["errors"], [])
+            self.assertEqual(c4["parity_audit"]["metrics"][0]["status"], "NEEDS_REVIEW")
+            self.assertTrue(any(w["check"] == "ADP-PARITY: run-score ranges do not overlap" for w in c4["warnings"]))
+
+            # Verify audit passed check emission across all edge cases (all PASS, PASS+REVIEW, empty, oracle-only, valid+null).
+            pass_m = {
+                "benchmark_name": "Demo", "metric": "ok",
+                "original": "55.0 ± 0.5", "harbor": "55.0 ± 0.5",
+                "original_runs": [54.5, 55.5], "harbor_runs": [54.5, 55.5],
+            }
+            gap_m = {
+                "benchmark_name": "Demo", "metric": "gap",
+                "original": "55.0 ± 0.5", "harbor": "58.0 ± 0.5",
+                "original_runs": [54.5, 55.5], "harbor_runs": [57.5, 58.5],
+            }
+            oracle_entry = {
+                "adapter_name": "fixture-ok-check", "agent": "oracle@1", "model": "m",
+                "date": "2026-12-01", "number_of_runs": 1,
+                "metrics": [{"benchmark_name": "Demo", "metric": "oracle", "harbor": "1.0"}],
+            }
+            base_entry = {
+                "adapter_name": "fixture-ok-check", "agent": "a@1", "model": "m",
+                "date": "2026-12-01", "number_of_runs": 2,
+            }
+            ok_cases = (
+                ("all_pass", [dict(base_entry, metrics=[pass_m])], True),
+                ("pass_and_oracle", [dict(base_entry, metrics=[pass_m]), oracle_entry], True),
+                ("pass_and_review", [dict(base_entry, metrics=[pass_m, gap_m])], False),
+                ("zero_metrics", [dict(base_entry, metrics=[])], False),
+                ("oracle_only", [oracle_entry], False),
+                ("valid_plus_null_metric", [dict(base_entry, metrics=[pass_m, None])], False),
+            )
+            ok_dir = self._write_minimal_adapter(repo_root, "fixture-ok-check", [dict(base_entry, metrics=[pass_m])])
+            for label, payload, expect_ok in ok_cases:
+                with self.subTest(audit_ok_case=label):
+                    (ok_dir / "parity_experiment.json").write_text(json.dumps(payload), encoding="utf-8")
+                    rep = validator.validate_adapter(ok_dir)
+                    has_audit_ok = any("ADP-STATS / ADP-PARITY audit:" in p for p in rep.passed)
+                    self.assertEqual(has_audit_ok, expect_ok)
 
             # Running from inside the adapter dir with `.` resolves adapter name & baseline properly.
             proc_dot = subprocess.run(
@@ -624,9 +946,27 @@ class ParityStatsTests(unittest.TestCase):
             self.assertEqual(serialized["metric_count"], len(audit.metrics))
             for m in audit.metrics:
                 total += 1
-                self.assertIn(m.status, ("PASS", "FAIL", "INSUFFICIENT_DATA", "NOT_APPLICABLE"))
+                self.assertIn(
+                    m.status,
+                    ("PASS", "FAIL", "NEEDS_REVIEW", "INSUFFICIENT_DATA", "NOT_APPLICABLE"),
+                )
                 if m.status == "PASS":
+                    self.assertIs(m.ranges_overlap, True)
                     self.assertIn("ranges_overlap", m.checked_fields)
+                elif m.status == "FAIL":
+                    self.assertTrue(any(d.level == "error" for d in m.diagnostics))
+                elif m.status == "NEEDS_REVIEW":
+                    self.assertIs(m.ranges_overlap, False)
+                    self.assertFalse(any(d.level == "error" for d in m.diagnostics))
+                    self.assertTrue(
+                        any(
+                            d.code == "ADP-PARITY-RANGE-OVERLAP" and d.level == "warning"
+                            for d in m.diagnostics
+                        )
+                    )
+                if m.ranges_overlap is False:
+                    has_err = any(d.level == "error" for d in m.diagnostics)
+                    self.assertEqual(m.status, "FAIL" if has_err else "NEEDS_REVIEW")
             rh = validator.validate_adapter(d)
             rb = validator.validate_adapter(d)
             validator.separate_preexisting(rh, rb)
@@ -697,7 +1037,9 @@ class ParityStatsTests(unittest.TestCase):
             rb = validator.validate_adapter(base_dir)
             rh = validator.validate_adapter(head_dir)
             validator.separate_preexisting(rh, rb)
-            self.assertTrue(all(d.preexisting for d in rh.parity_audit.metrics[0].diagnostics if d.level == "error"))
+            err_diags = [d for d in rh.parity_audit.metrics[0].diagnostics if d.level == "error"]
+            self.assertEqual([d.code for d in err_diags], ["ADP-STATS-MEAN", "ADP-STATS-SEM"])
+            self.assertTrue(all(d.preexisting for d in err_diags))
             rc_msgs = [w.message for w in rh.warnings if w.check == "ADP-PARITY: run count mismatch"]
             self.assertTrue(any("`original_trials`" in msg for msg in rc_msgs))
             self.assertTrue(any("`original_json_runs`" in msg for msg in rc_msgs))
